@@ -158,7 +158,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                         I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
-            .mclk = PIN_I2S_MCLK,
+            .mclk = I2S_GPIO_UNUSED,   /* M5 官方：StickS3 不用 MCLK，codec 用 BCLK */
             .bclk = PIN_I2S_BCLK,
             .ws = PIN_I2S_LRCK,
             .dout = PIN_I2S_DOUT,
@@ -207,7 +207,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
         .pa_pin = -1,           /* 功放由 PMIC 控制，不走 GPIO */
         .pa_reverted = false,
         .master_mode = false,   /* ESP32 是 I2S 主机 */
-        .use_mclk = true,
+        .use_mclk = false,   /* 官方：MCLK=BCLK（0x01=0xB5） */
         .digital_mic = false,
         .invert_mclk = false,
         .invert_sclk = false,
@@ -240,6 +240,24 @@ bool audio_init(i2c_master_bus_handle_t bus)
     if (err != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "codec open failed %d", err);
         return false;
+    }
+
+    /* 按 M5Unified 的 StickS3 官方序列覆盖（MCLK=BCLK 那套） */
+    {
+        static const uint8_t k_init[][2] = {
+            {0x00, 0x80},   /* RESET / CSM power on */
+            {0x01, 0xB5},   /* CLOCK_MANAGER / MCLK = BCLK */
+            {0x02, 0x18},   /* CLOCK_MANAGER / MULT_PRE = 3 */
+            {0x0D, 0x01},   /* SYSTEM / power up analog */
+            {0x12, 0x00},   /* SYSTEM / power-up DAC */
+            {0x13, 0x10},   /* SYSTEM / enable output to HP drive */
+            {0x32, 0xBF},   /* DAC volume = 0 dB */
+            {0x37, 0x08},   /* bypass DAC equalizer */
+        };
+        for (int i = 0; i < (int)(sizeof(k_init) / sizeof(k_init[0])); i++) {
+            esp_codec_dev_write_reg(s_dev, k_init[i][0], k_init[i][1]);
+        }
+        ESP_LOGI(TAG, "ES8311 init per M5Unified (MCLK=BCLK, 0x01=0xB5)");
     }
 
     s_q = xQueueCreate(8, sizeof(int));
