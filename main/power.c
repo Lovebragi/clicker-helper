@@ -76,6 +76,7 @@ bool power_init(i2c_master_bus_handle_t bus)
 
     bool ok = true;
     ok &= pmic_update(0x06, 0x08, 0x00);   /* Grove 5V boost 开 */
+    ok &= pmic_update(0x16, 0x00, 0xF0);   /* GPIO2/GPIO3 功能位=00 普通 GPIO（M5PM1 0x16） */
     ok &= pmic_update(0x10, 0x04, 0x00);   /* GPIO2 = 输出（L3B_EN） */
     ok &= pmic_update(0x13, 0x00, 0x04);   /* 推挽 */
     ok &= pmic_update(0x11, 0x04, 0x00);   /* 输出高 */
@@ -115,6 +116,7 @@ bool power_spk_enable(bool on)
 {
     /* PYG3 控扬声器功放 SHDN：0x10 bit3 = 方向(输出)，0x13 bit3 = 推挽，0x11 bit3 = 电平 */
     bool ok = true;
+    ok &= pmic_update(0x16, 0x00, 0xC0);   /* GPIO3 功能位=00（GPIO），否则写电平无效 */
     ok &= pmic_update(0x10, 0x08, 0x00);
     ok &= pmic_update(0x13, 0x00, 0x08);
     ok &= pmic_update(0x11, on ? 0x08 : 0x00, on ? 0x00 : 0x08);
