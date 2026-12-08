@@ -323,6 +323,7 @@ void app_main(void)
         int mv_bat = -1, mv_vin = -1, mv_5v = -1;
         if (bus) power_read_rails(&mv_bat, &mv_vin, &mv_5v);
         s_bat_mv = mv_bat;
+        power_set_usb_state(mv_vin > 4300);
         ESP_LOGI(TAG, "battery %d mV (%d%%)", mv_bat, power_batt_percent(mv_bat));
     }
 
@@ -486,6 +487,7 @@ void app_main(void)
             int mv_bat = -1, mv_vin = -1, mv_5v = -1;
             if (bus) power_read_rails(&mv_bat, &mv_vin, &mv_5v);
             s_bat_mv = mv_bat;
+            power_set_usb_state(mv_vin > 4300);   /* >4.3V 认为插着 USB */
             bat_t0 = now;
         }
 

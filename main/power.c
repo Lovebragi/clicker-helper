@@ -112,6 +112,11 @@ bool power_spk_level(bool on)
     return pmic_update(0x11, on ? 0x08 : 0x00, on ? 0x00 : 0x08);
 }
 
+static bool s_usb_present = true;
+
+void power_set_usb_state(bool on) { s_usb_present = on; }
+bool power_usb_present(void) { return s_usb_present; }
+
 bool power_spk_enable(bool on)
 {
     /* PYG3 控扬声器功放 SHDN：0x10 bit3 = 方向(输出)，0x13 bit3 = 推挽，0x11 bit3 = 电平 */

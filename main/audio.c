@@ -289,11 +289,15 @@ void audio_diag_boot(void)
     audio_play(CLIP_ID_WELCOME);
 }
 
+/* 官方注意事项：电池供电时音量建议 <75%，否则可能因功率过大意外重启 */
+#define VOL_LIMIT_BAT 75
+
 void audio_set_volume(int pct)
 {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     s_vol = pct;
+    if (!power_usb_present() && pct > VOL_LIMIT_BAT) pct = VOL_LIMIT_BAT;
     if (!s_dev) return;
     /* esp_codec_dev_set_out_vol() 的 0~100 映射在这个 codec 上几乎是平的
        （实测 20% 反而比 85% 还响），所以直接写 ES8311 的 DAC 音量寄存器：
