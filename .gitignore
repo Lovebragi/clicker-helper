@@ -1,0 +1,28 @@
+# ESP-IDF 构建产物
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# 日志与标定记录
+*.log
+*.bin
+
+# Python
+__pycache__/
+*.pyc
+
+# 临时图片（工具生成的示例图保留，其他忽略）
+tools/synth_cal.png
+tools/attitude_demo.png
+tools/wall_demo.png
+tools/rec_demo.png
+tools/replay_demo.png
+tools/strain_demo.png
+tools/release_zoom*.png
+tools/cal_curves.png
+
+# 系统
+Thumbs.db
+.DS_Store

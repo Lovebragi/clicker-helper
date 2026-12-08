@@ -1,0 +1,559 @@
+/*
+ * s3_clicker — M5Stack StickS3 上的响片/拉力计界面固件
+ *
+ * 操作逻辑：
+ *   开始页（竖屏）：两个按钮 Start / Calibration
+ *     KEY1 短按 = 确定（进入当前高亮的按钮）
+ *     KEY2 短按 = 移动焦点
+ *     KEY1 双击 = 退出（在子页面里回到开始页）
+ *   进入 Start（横屏 240x135）：实时显示 HX711 数据（大数字 + 力度条）
+ *     KEY2 双击 = 循环横屏的两种方向（存进 NVS，掉电记住）
+ *   进入 Calibration（横屏）：占位页，内容待做
+ *
+ * 硬件：
+ *   LCD  ST7789P3 135x240  MOSI=39 SCK=40 DC=45 CS=41 RST=21 BL=38
+ *   HX711 DAT=G10 CLK=G9   Grove 5V 由 PMIC 0x06 bit3 打开，等 500 ms
+ *   KEY1=G11 KEY2=G12      按下为低
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/task.h"
+
+#include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#include "driver/i2c_master.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_pm.h"
+#include "esp_timer.h"
+#include "nvs_flash.h"
+
+#include "board.h"
+#include "audio.h"
+#include "calibration.h"
+#include "imu.h"
+#include "hx711.h"
+#include "input.h"
+#include "lcd.h"
+#include "power.h"
+#include "screen.h"
+#include "shot.h"
+
+static const char *TAG = "app";
+
+#define LOOP_MS 25        /* 40 Hz：按键采样 25 ms 一次 */
+#define START_DRAW_EVERY 2 /* 横屏页 20 fps，够看又不浪费 SPI */
+
+typedef enum {
+    SCR_MENU = 0,
+    SCR_START,
+    SCR_CALIB,
+    SCR_SETUP,
+} screen_id_t;
+
+static screen_id_t s_screen = SCR_MENU;
+static int s_focus;              /* 0 = Start, 1 = Calib, 2 = Setup */
+static int s_setup_focus;        /* Setup 页里 0 = 亮度, 1 = 音量 */
+static int s_bl_pct = 100;
+static int s_vol_pct = 90;
+
+static hx_view_t s_view;
+static int64_t s_last_prompt_ms;
+static int64_t s_last_active;      /* 最后一次“有动作”的时刻 */
+static bool    s_screen_off;       /* 当前是否熄屏省电 */
+static int32_t s_prev_delta;
+static int s_idle_cnt;
+static volatile float s_imu_tilt;   /* 设备 X 轴与重力夹角（度） */
+static int32_t s_scale = HX_SCALE_DEFAULT;
+
+#if DEMO_AUTO_NAV
+/* 自测脚本：时间(ms) → 注入的按键事件 */
+static const struct {
+    int64_t  t_ms;
+    uint32_t ev;
+    const char *name;
+} k_demo[] = {
+    {2500, EV_K2_SINGLE, "focus calib"},
+    {3000, EV_K1_SINGLE, "enter calib"},
+    {3500, EV_K1_SINGLE, "shot1 start"},
+    {6500, EV_K1_SINGLE, "shot1 stop"},
+    {7000, EV_K1_SINGLE, "shot2 start"},
+    {10000, EV_K1_SINGLE, "shot2 stop"},
+    {10500, EV_K1_SINGLE, "shot3 start"},
+    {13500, EV_K1_SINGLE, "shot3 stop"},
+    {15000, EV_K1_DOUBLE, "back to menu"},
+    {16000, EV_K2_SINGLE, "focus start"},
+    {16500, EV_K1_SINGLE, "enter start"},
+};
+#define DEMO_N ((int)(sizeof(k_demo) / sizeof(k_demo[0])))
+#endif
+
+
+/* ---------------- UI 设置持久化 ---------------- */
+
+static void ui_load(void)
+{
+    nvs_handle_t h;
+    uint8_t bl = 100, vol = 90;
+    if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "bl", &bl);
+        nvs_get_u8(h, "vol", &vol);
+        nvs_close(h);
+    }
+    s_bl_pct = (bl >= 20 && bl <= 100) ? bl : 100;
+    s_vol_pct = (vol >= 20 && vol <= 100) ? vol : 90;
+}
+
+static void ui_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ui", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "bl", (uint8_t)s_bl_pct);
+    nvs_set_u8(h, "vol", (uint8_t)s_vol_pct);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static int next_pct(int pct)
+{
+    return (pct >= 100) ? 20 : pct + 20;
+}
+
+/* ---------------- IMU 采样任务（100 Hz） ---------------- */
+
+static void imu_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        imu_sample_t s;
+        if (imu_read(&s)) {
+            int16_t a[3] = {s.ax, s.ay, s.az};
+            int16_t g[3] = {s.gx, s.gy, s.gz};
+            cal_imu_feed(a, g, esp_timer_get_time() / 1000);
+
+            /* 倾角：设备 X 轴与重力方向的夹角（倒立安装时举弓 ≈ 180°→取 0°） */
+            float ax = (float)s.ax, ay = (float)s.ay, az = (float)s.az;
+            float n = sqrtf(ax * ax + ay * ay + az * az);
+            if (n > 1.0f) {
+                float c = ax / n;
+                if (c < 0) c = -c;               /* 正倒不管，只看与垂线夹角 */
+                if (c > 1.0f) c = 1.0f;
+                s_imu_tilt = acosf(c) * 57.29578f;
+            }
+        }
+        /* 标定记录时 100 Hz，平时 25 Hz 省电 */
+        int ms = (cal_get()->state == CAL_REC) ? 10 : 40;
+        vTaskDelay(pdMS_TO_TICKS(ms));
+    }
+}
+
+
+/* ---------------- HX711 去皮 ---------------- */
+
+static bool hx_tare(int32_t *zero_out)
+{
+    int64_t sum = 0;
+    int n = 0;
+    for (int i = 0; i < 20 && n < 12; i++) {
+        int32_t v;
+        if (hx711_read(&v, 100)) {
+            sum += v;
+            n++;
+        }
+    }
+    if (n < 4) return false;
+    *zero_out = (int32_t)(sum / n);
+    ESP_LOGI(TAG, "HX711 tare=%ld (%d samples)", (long)*zero_out, n);
+    return true;
+}
+
+/* ---------------- 主程序 ---------------- */
+
+void app_main(void)
+{
+    /* 二进制帧不能被 LF→CRLF 翻译：关掉 USB-Serial-JTAG 的换行转换 */
+    usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_LF);
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
+
+    printf("\n");
+    ESP_LOGI(TAG, "=== s3_clicker : StickS3 ===");
+
+    esp_err_t nerr = nvs_flash_init();
+    if (nerr == ESP_ERR_NVS_NO_FREE_PAGES || nerr == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nerr = nvs_flash_init();
+    }
+    if (nerr != ESP_OK) ESP_LOGW(TAG, "NVS init failed: %s", esp_err_to_name(nerr));
+
+    cal_init();   /* 读上次保存的标定值 */
+
+    /* I2C：只有 PMIC 在这条总线上（G47/G48） */
+    i2c_master_bus_config_t bus_cfg = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = PIN_I2C_SDA,
+        .scl_io_num = PIN_I2C_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t bus = NULL;
+    if (i2c_new_master_bus(&bus_cfg, &bus) != ESP_OK) {
+        ESP_LOGE(TAG, "i2c bus init failed");
+        bus = NULL;
+    }
+
+    /* 电源：Grove 5V + L3B，内部等 500 ms */
+    bool pwr_ok = bus ? power_init(bus) : false;
+    if (!pwr_ok) ESP_LOGW(TAG, "PMIC init incomplete: Grove 5V / L3B may be off");
+
+    bool lcd_ok = lcd_init();
+    if (!lcd_ok) ESP_LOGE(TAG, "LCD init failed (headless mode)");
+
+#if LCD_BOOT_SPLASH
+    /* 红 → 绿 → 蓝 各 0.25 s：既是开机动画，也是“屏真的初始化成功”的指示灯 */
+    if (lcd_ok) lcd_boot_splash();
+#endif
+
+#if LCD_BOOT_SWEEP
+    /*
+     * 频率扫描：20 MHz 纯红 → 26 MHz 纯绿 → 40 MHz 纯蓝。
+     * 哪张是均匀的纯色，就说明那个频率能跑；剩下的雪花就是频率/走线问题。
+     */
+    if (lcd_ok) {
+        static const struct {
+            int mhz;
+            uint16_t color;
+            const char *name;
+        } sweep[] = {
+            {20, 0xF800, "solid RED   @ 20 MHz"},
+            {26, 0x07E0, "solid GREEN @ 26 MHz"},
+            {40, 0x001F, "solid BLUE  @ 40 MHz"},
+        };
+        for (int i = 0; i < (int)(sizeof(sweep) / sizeof(sweep[0])); i++) {
+            if (!lcd_reinit(sweep[i].mhz)) {
+                ESP_LOGE(TAG, "SWEEP: reinit %d MHz failed", sweep[i].mhz);
+                continue;
+            }
+            ESP_LOGI(TAG, "SWEEP: %s", sweep[i].name);
+            lcd_clear(sweep[i].color);
+            lcd_flush();
+            vTaskDelay(pdMS_TO_TICKS(1500));
+        }
+        /* 回到默认时钟继续 */
+        if (!lcd_reinit(LCD_SPI_MHZ)) ESP_LOGE(TAG, "reinit default clock failed");
+    }
+#endif
+
+#if LCD_BOOT_SWEEP
+    if (lcd_ok) lcd_bench();   /* 先量几种分条粒度的耗时 */
+#endif
+
+#if LCD_BOOT_TEST
+    /* 开机 1.5 s 硬件自检图：彩条 + 1 px 棋盘 + 文字。
+       彩条干净说明 SPI/DMA/窗口都正常；棋盘有噪点说明数据链有问题。 */
+    if (lcd_ok) {
+        ESP_LOGI(TAG, "LCD TEST: portrait 135x240");
+        lcd_test_pattern();
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        ESP_LOGI(TAG, "LCD TEST: landscape 240x135 (rot=%d)", lcd_land_rot());
+        lcd_set_landscape(true);
+        lcd_test_pattern();
+        vTaskDelay(pdMS_TO_TICKS(1200));
+        lcd_set_landscape(false);
+    }
+#endif
+
+    hx711_begin(PIN_HX_DT, PIN_HX_SCK);
+    input_init();
+
+    /* BMI270：标定记录需要 100 Hz 六轴，单独开一个采样任务 */
+    /* 动态调频：没活时降到 80 MHz，需要时再拉满 240 MHz */
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 80,
+        .light_sleep_enable = false,
+    };
+    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
+    ESP_LOGI(TAG, "esp_pm: %s (80~240 MHz DFS)", esp_err_to_name(pm_err));
+
+    ui_load();
+    if (lcd_ok) lcd_set_backlight(s_bl_pct);   /* 应用保存的亮度 */
+    bool audio_ok = audio_init(bus);
+    if (!audio_ok) ESP_LOGW(TAG, "ES8311 init failed, no sound");
+    audio_set_volume(s_vol_pct);
+
+    bool imu_ok = bus ? imu_init(bus) : false;
+    if (imu_ok) {
+        BaseType_t rc = xTaskCreate(imu_task, "imu", 4096, NULL, 4, NULL);
+        ESP_LOGI(TAG, "boot: imu task create rc=%d", (int)rc);
+    } else {
+        ESP_LOGW(TAG, "BMI270 init failed, IMU not recorded");
+    }
+
+#if AUDIO_BOOT_TEST
+    if (audio_ok) {
+        audio_diag_boot();   /* 开机自检：4 段 1kHz + 欢迎语，用来判断功放/喇叭通不通 */
+    }
+#endif
+    /* 有记录且插着 USB（说明有人在读），或者开机按住 KEY1，就把记录发出去 */
+    if (cal_record_count() > 0 &&
+        (usb_serial_jtag_is_connected() || gpio_get_level(PIN_KEY1) == 0)) {
+        ESP_LOGI(TAG, "dumping %d calibration records (binary frames)", cal_record_count());
+        cal_dump_bin();
+    }
+
+    memset(&s_view, 0, sizeof(s_view));
+    s_view.scale = s_scale;
+    s_view.zero = 0;
+
+    /* 不再开机阻塞等 HX711：插上后主循环会自动去皮（retare 逻辑），真正随插随用 */
+    bool hx_ok = false;
+    ESP_LOGI(TAG, "HX711: no boot wait, auto-tare when data arrives");
+
+    int s_bat_mv = -1;
+    /* 开机先读一次电池，别让菜单前几秒显示 "--" */
+    {
+        int mv_bat = -1, mv_vin = -1, mv_5v = -1;
+        if (bus) power_read_rails(&mv_bat, &mv_vin, &mv_5v);
+        s_bat_mv = mv_bat;
+        ESP_LOGI(TAG, "battery %d mV (%d%%)", mv_bat, power_batt_percent(mv_bat));
+    }
+
+    bool dirty = true;
+    s_last_active = esp_timer_get_time();
+    TickType_t last_wake = xTaskGetTickCount();
+    int64_t now = esp_timer_get_time();
+    int64_t fps_t0 = now, menu_t0 = now, bat_t0 = now, cal_t0 = now;
+    uint32_t sps_count = 0;
+    uint32_t s_tick = 0;
+    int retare_n = 0;
+    int64_t retare_sum = 0;
+
+    while (1) {
+        now = esp_timer_get_time();
+        s_tick++;
+        uint32_t ev = input_poll();
+
+#if DEMO_AUTO_NAV
+        static int demo_i = 0;
+        static int64_t demo_t0 = 0;
+        if (!demo_t0) demo_t0 = now;
+        while (demo_i < DEMO_N && (now - demo_t0) / 1000 >= k_demo[demo_i].t_ms) {
+            ESP_LOGI(TAG, "DEMO: %s", k_demo[demo_i].name);
+            ev |= k_demo[demo_i].ev;
+            demo_i++;
+            break;   /* 每轮最多注入一个 */
+        }
+#endif
+
+        /* ---- 按键 ---- */
+        if (ev & EV_K1_DOUBLE) {
+            if (s_screen == SCR_CALIB && cal_shots_done() >= 2 &&
+                cal_get()->state != CAL_ALL_DONE) {
+                ESP_LOGI(TAG, "double K1 in calib -> finish early (%d shots)", cal_shots_done());
+                cal_finish();
+            }
+            if (s_screen != SCR_MENU) {
+                ESP_LOGI(TAG, "double K1 -> back to menu");
+                s_screen = SCR_MENU;
+                if (shot_active()) shot_reset();
+                audio_stop();
+                dirty = true;
+            }
+        } else if (ev & EV_K1_SINGLE) {
+            if (s_screen == SCR_MENU) {
+                if (s_focus == 0) s_screen = SCR_START;
+                else if (s_focus == 1) s_screen = SCR_CALIB;
+                else s_screen = SCR_SETUP;
+                ESP_LOGI(TAG, "enter %s", s_screen == SCR_START ? "start" :
+                                        (s_screen == SCR_CALIB ? "calib" : "setup"));
+                if (s_screen == SCR_CALIB) cal_start_session();
+                if (s_screen == SCR_START) { shot_reset(); audio_stop(); }
+                if (s_screen == SCR_SETUP) s_setup_focus = 0;
+                dirty = true;
+            } else if (s_screen == SCR_SETUP) {
+                /* K1：把当前选中项按 20→40→60→80→100→20 循环 */
+                if (s_setup_focus == 0) {
+                    s_bl_pct = next_pct(s_bl_pct);
+                    lcd_set_backlight(s_bl_pct);
+                } else {
+                    s_vol_pct = next_pct(s_vol_pct);
+                    audio_set_volume(s_vol_pct);
+                }
+                ui_save();
+                ESP_LOGI(TAG, "setup: brightness=%d%% volume=%d%%", s_bl_pct, s_vol_pct);
+                dirty = true;
+            } else if (s_screen == SCR_CALIB) {
+                cal_k1();
+                dirty = true;
+            }
+        }
+
+        if (ev & EV_K1_LONG) {
+            if (s_screen == SCR_MENU) {
+                /* 菜单长按 KEY1：把 flash 里的三次曲线打到串口，方便 PC 端随时重新读 */
+                ESP_LOGI(TAG, "manual dump of calibration curves");
+                cal_dump_bin();
+                dirty = true;
+            }
+        }
+
+        if (ev & EV_K2_SINGLE) {
+            if (s_screen == SCR_MENU) {
+                s_focus = (s_focus + 1) % 3;
+                ESP_LOGI(TAG, "focus %d", s_focus);
+                dirty = true;
+            } else if (s_screen == SCR_SETUP) {
+                s_setup_focus = (s_setup_focus + 1) % 2;
+                ESP_LOGI(TAG, "setup focus %d", s_setup_focus);
+                dirty = true;
+            }
+        }
+        if (ev & EV_K2_DOUBLE) {
+            if (s_screen == SCR_START) {
+                int rot = lcd_land_rot() ? 0 : 1;
+                lcd_set_land_rot(rot);
+                ESP_LOGI(TAG, "landscape rot -> %d (saved)", rot);
+                dirty = true;
+            }
+        }
+
+        /* ---- HX711（10 SPS，非阻塞）---- */
+        int32_t raw;
+        if (hx711_try_read(&raw)) {
+            s_view.raw = raw;
+            sps_count++;
+            if (!hx_ok) {
+                retare_sum += raw;
+                if (++retare_n >= 12) {
+                    s_view.zero = (int32_t)(retare_sum / retare_n);
+                    hx_ok = true;
+                    s_view.ok = true;
+                    retare_n = 0;
+                    retare_sum = 0;
+                    ESP_LOGI(TAG, "HX711 up, auto tare=%ld", (long)s_view.zero);
+                    dirty = true;
+                }
+            } else {
+                s_view.delta = raw - s_view.zero;
+                if (s_view.delta > s_view.peak) s_view.peak = s_view.delta;
+                if (-s_view.delta > s_view.peak) s_view.peak = -s_view.delta;
+                cal_feed(s_view.delta, now / 1000);
+
+                if (s_screen == SCR_START) {
+                    uint32_t sev = shot_feed(s_view.delta, now / 1000, cal_span(), (int)s_imu_tilt);
+                    if (sev & SHOT_EV_NOCK)    audio_play(CLIP_ID_NOCK);
+                    /* 百分比提示：进度条在最后 0.3~0.5 s 里会连跨好几档，
+                       所以 700 ms 内只播最高的一档，避免"五十…六十…"互相打断 */
+                    uint32_t pct_ev = sev & (SHOT_EV_50 | SHOT_EV_60 | SHOT_EV_70 |
+                                             SHOT_EV_80 | SHOT_EV_90);
+                    if (pct_ev && (now / 1000 - s_last_prompt_ms) > 700) {
+                        s_last_prompt_ms = now / 1000;
+                        if (pct_ev & SHOT_EV_90)      audio_play(CLIP_ID_90);
+                        else if (pct_ev & SHOT_EV_80) audio_play(CLIP_ID_80);
+                        else if (pct_ev & SHOT_EV_70) audio_play(CLIP_ID_70);
+                        else if (pct_ev & SHOT_EV_60) audio_play(CLIP_ID_60);
+                        else                          audio_play(CLIP_ID_50);
+                    }
+                    if (sev & SHOT_EV_95)      audio_play(CLIP_ID_FINAL);
+                    if (sev & SHOT_EV_DONE)    ESP_LOGI(TAG, "shot finished 100%%");
+                    dirty = true;
+                }
+            }
+
+            /* 每个样本一行：PC 端实时窗口用（10 Hz） */
+            printf("CSV,%lld,%d,%ld,%ld,%ld,%ld,%lu,page=%d,bat=%d,pct=%d\n", (long long)(now / 1000),
+                   s_view.ok ? 1 : 0, (long)s_view.raw, (long)s_view.delta, (long)s_view.peak,
+                   (long)s_view.zero, (unsigned long)s_view.sps, (int)s_screen, s_bat_mv,
+                   power_batt_percent(s_bat_mv));
+        }
+
+        /* ---- 1 Hz 采样率 + 电池电压 ---- */
+        if (now - fps_t0 >= 1000000) {
+            s_view.sps = sps_count;
+            sps_count = 0;
+            fps_t0 = now;
+        }
+        /* 电池 5 秒读一次就够（电压变化很慢） */
+        if (now - bat_t0 >= 5000000) {
+            int mv_bat = -1, mv_vin = -1, mv_5v = -1;
+            if (bus) power_read_rails(&mv_bat, &mv_vin, &mv_5v);
+            s_bat_mv = mv_bat;
+            bat_t0 = now;
+        }
+
+        cal_tick(now / 1000);
+
+        /* CSV 已经改成“每个样本一行”，见上面 HX711 分支 */
+
+        /* ---- 空闲熄屏（省电）：用循环计数 ---- */
+        if (ev != 0) s_idle_cnt = 0;
+        if (s_screen == SCR_START && shot_bow_up()) s_idle_cnt = 0;
+        if (s_view.ok) {
+            int32_t d = s_view.delta - s_prev_delta;
+            if (d < 0) d = -d;
+            if (cal_span() > 0 && d > cal_span() / 20) s_idle_cnt = 0;
+        }
+        s_prev_delta = s_view.delta;
+        if (!s_screen_off) {
+            s_idle_cnt++;
+            if (s_idle_cnt * LOOP_MS > IDLE_OFF_MS) {
+                lcd_set_backlight(0);
+                lcd_panel_on(false);
+                s_screen_off = true;
+                ESP_LOGI(TAG, "idle: screen off after %d ms", s_idle_cnt * LOOP_MS);
+            }
+        } else if (s_idle_cnt == 0) {
+            lcd_panel_on(true);
+            lcd_set_backlight(s_bl_pct);
+            s_screen_off = false;
+            dirty = true;
+            ESP_LOGI(TAG, "wake: screen on");
+        }
+
+        /* ---- 画屏 ---- */
+        if (lcd_ok && !s_screen_off && !audio_busy()) {
+            int pct = power_batt_percent(s_bat_mv);
+            switch (s_screen) {
+            case SCR_START:
+                if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up());
+                break;
+            case SCR_CALIB:
+                /* 记录中 10 Hz 刷新，其它状态按需 */
+                if (dirty || now - cal_t0 > 100000) {
+                    screen_calib(cal_get(), pct);
+                    dirty = false;
+                    cal_t0 = now;
+                }
+                break;
+            case SCR_SETUP:
+                if (dirty || now - menu_t0 > 500000) {
+                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, pct);
+                    dirty = false;
+                    menu_t0 = now;
+                }
+                break;
+            default:
+                if (dirty || now - menu_t0 > 500000) {
+                    screen_menu(&s_view, s_focus, pct);
+                    dirty = false;
+                    menu_t0 = now;
+                }
+                break;
+            }
+        } else {
+            dirty = false;
+        }
+
+        /* 记录期间跑到 100 Hz，让 HX711 的读取延迟 ≤10 ms，便于和 IMU 对齐 */
+        int period_ms = (cal_get()->state == CAL_REC) ? 10 : LOOP_MS;
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(period_ms));
+    }
+}

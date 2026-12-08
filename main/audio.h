@@ -1,0 +1,36 @@
+/*
+ * audio.h — ES8311 + I2S 播放内置提示音
+ *
+ * 硬件：I2S0 TX → ES8311(0x18) → AW8737 功放 → 喇叭
+ *   MCLK G18 / BCLK G17 / LRCK G15 / DAC 数据 G14
+ *   功放 SHDN 由 PMIC 的 PYG3 控制（0x11 bit3），必须先拉高
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "driver/i2c_master.h"
+
+/* 内置片段编号（对应 clips.h 的 clip_table 顺序） */
+enum {
+    CLIP_ID_NOCK = 0,   /* 已搭箭 */
+    CLIP_ID_50,
+    CLIP_ID_60,
+    CLIP_ID_70,
+    CLIP_ID_80,
+    CLIP_ID_90,
+    CLIP_ID_FINAL,      /* 视频前 1.2 s */
+    CLIP_ID_WELCOME,    /* 欢迎使用响片小帮手 */
+};
+
+bool audio_init(i2c_master_bus_handle_t bus);
+bool audio_ready(void);
+bool audio_busy(void);   /* 正在播放（此时不要刷屏） */
+void audio_play(int clip_id);         /* 非阻塞：入队播放 */
+void audio_stop(void);
+void audio_test_tone(int ms);
+/* 音量 0~100（同时记住，后面播放都用它） */
+void audio_set_volume(int pct);
+int  audio_volume(void);
+void audio_diag_boot(void);      /* 功放排查序列 */   /* 1 kHz 测试音，排查通路用 */
