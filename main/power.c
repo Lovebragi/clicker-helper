@@ -70,12 +70,26 @@ static bool pmic_read_u16(uint8_t reg, uint16_t *out)
     return true;
 }
 
+/* 打印 M5PM1 身份与电源状态（数据手册 表3：0x00-0x05） */
+void power_dump_info(void)
+{
+    uint8_t id = 0, model = 0, hw = 0, sw = 0, src = 0, wake = 0, cfg = 0;
+    pmic_read_u8(0x00, &id);  pmic_read_u8(0x01, &model);
+    pmic_read_u8(0x02, &hw);  pmic_read_u8(0x03, &sw);
+    pmic_read_u8(0x04, &src); pmic_read_u8(0x05, &wake);
+    pmic_read_u8(0x06, &cfg);
+    ESP_LOGI(TAG, "M5PM1 id=0x%02x model=0x%02x hw=%d sw=%d src=0x%02x wake=0x%02x pwr_cfg=0x%02x",
+             id, model, hw, sw, src, wake, cfg);
+    ESP_LOGI(TAG, "  src bit0=USB bit1=5VIN bit2=BAT   (当前: %s)",
+             (src & 1) ? "USB" : ((src & 2) ? "5VIN" : ((src & 4) ? "电池" : "未知")));
+}
+
 bool power_init(i2c_master_bus_handle_t bus)
 {
     if (!pmic_open(bus)) return false;
 
     bool ok = true;
-    ok &= pmic_update(0x06, 0x08, 0x00);   /* Grove 5V boost 开 */
+    ok &= pmic_update(0x06, 0x09, 0x00);   /* bit3=5V输出(给HX711)、bit0=CHG_EN 允许充电 */
     ok &= pmic_update(0x16, 0x00, 0xF0);   /* GPIO2/GPIO3 功能位=00 普通 GPIO（M5PM1 0x16） */
     ok &= pmic_update(0x10, 0x04, 0x00);   /* GPIO2 = 输出（L3B_EN） */
     ok &= pmic_update(0x13, 0x00, 0x04);   /* 推挽 */
@@ -83,6 +97,7 @@ bool power_init(i2c_master_bus_handle_t bus)
 
     /* HX711 上电复位 + 第一次转换、屏的外设轨稳定，都要等一会儿 */
     vTaskDelay(pdMS_TO_TICKS(HX711_POWER_UP_MS));
+    if (ok) power_dump_info();
     return ok;
 }
 
