@@ -111,9 +111,10 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
     const char *st_name = "READY";
     uint16_t st_col = C_DIM;
     switch (state) {
-    case 1: st_name = "NOCKED";   st_col = C_YELLOW; break;
-    case 2: st_name = "DRAW";     st_col = C_GREEN;  break;
-    case 3: st_name = "RELEASED"; st_col = C_RED;    break;
+    case 1: st_name = "OPEN";     st_col = C_DIM;    break;
+    case 2: st_name = "NOCKED";   st_col = C_YELLOW; break;
+    case 3: st_name = "DRAW";     st_col = C_GREEN;  break;
+    case 4: st_name = "RELEASED"; st_col = C_RED;    break;
     default: break;
     }
     if (v->ok) {
@@ -156,9 +157,10 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
     lcd_text(buf, tx, by + 56, 1, bow_up ? C_GREEN : C_DIM, (int)C_BG);
 
     const char *hint = "put arrow";
-    if (state == 1) hint = "nocked";
-    else if (state == 2) hint = "draw...";
-    else if (state == 3) hint = "release";
+    if (state == 1) hint = "hold 1.5s";
+    else if (state == 2) hint = "nocked";
+    else if (state == 3) hint = "draw...";
+    else if (state == 4) hint = "release";
     lcd_text(hint, tx, by + 76, 1, st_col, (int)C_BG);
 
     snprintf(buf, sizeof(buf), "now");
@@ -257,28 +259,26 @@ void screen_calib(const cal_t *c, int batt_pct)
 
 /* ---------------- Setup（竖屏：亮度 / 音量） ---------------- */
 
-static void setup_row(int y, const char *name, int pct, bool focused)
+/* value: 右侧文字；blocks: 0~5 格进度块 */
+static void setup_row(int y, const char *name, const char *value, int blocks, bool focused)
 {
-    int x = 8, w = lcd_width() - 16, h = 64;
+    int x = 8, w = lcd_width() - 16, h = 54;
     uint16_t fill = focused ? C_ACCENT : C_CARD;
     lcd_fill_rect(x, y, w, h, fill);
     lcd_frame_rect(x, y, w, h, focused ? C_TEXT : C_LINE);
-    lcd_text(name, x + 6, y + 6, 1, focused ? C_DARK : C_TEXT, (int)fill);
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%d%%", pct);
-    lcd_text_right(buf, x + w - 6, y + 6, 2, focused ? C_DARK : C_ACCENT, (int)fill);
-    /* 进度块：5 格 */
-    int bx = x + 6, by = y + 32, bw = w - 12, bh = 16;
+    lcd_text(name, x + 6, y + 8, 1, focused ? C_DARK : C_TEXT, (int)fill);
+    lcd_text_right(value, x + w - 6, y + 5, 2, focused ? C_DARK : C_ACCENT, (int)fill);
+    int bx = x + 6, by = y + 30, bw = w - 12, bh = 14;
     for (int i = 0; i < 5; i++) {
         int seg = bw / 5 - 4;
         int sx = bx + i * (bw / 5);
-        bool on = pct >= (i + 1) * 20;
+        bool on = i < blocks;
         uint16_t c = on ? (focused ? C_DARK : C_GREEN) : C_LINE;
         lcd_fill_rect(sx, by, seg, bh, c);
     }
 }
 
-void screen_setup(int focus, int bl_pct, int vol_pct, int batt_pct)
+void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec, int batt_pct)
 {
     lcd_set_landscape(false);
     lcd_clear(C_BG);
@@ -287,8 +287,17 @@ void screen_setup(int focus, int bl_pct, int vol_pct, int batt_pct)
     batt_text(b, sizeof(b), batt_pct);
     header_bar("SETUP", b);
 
-    setup_row(44, "Brightness", bl_pct, focus == 0);
-    setup_row(120, "Volume", vol_pct, focus == 1);
+    char v[16];
+    snprintf(v, sizeof(v), "%d%%", bl_pct);
+    setup_row(32, "Brightness", v, bl_pct / 20, focus == 0);
+
+    snprintf(v, sizeof(v), "%d%%", vol_pct);
+    setup_row(92, "Volume", v, vol_pct / 20, focus == 1);
+
+    if (off_sec > 0) snprintf(v, sizeof(v), "%ds", off_sec);
+    else             snprintf(v, sizeof(v), "off");
+    int blocks = off_sec <= 0 ? 0 : (off_sec >= 60 ? 5 : (off_sec >= 30 ? 3 : 1));
+    setup_row(152, "Auto off", v, blocks, focus == 2);
 
     footer_hint("K1:change K2:next", C_DIM);
     lcd_flush();

@@ -26,7 +26,12 @@ enum {
 
 bool audio_init(i2c_master_bus_handle_t bus);
 bool audio_ready(void);
-bool audio_busy(void);   /* 正在播放（此时不要刷屏） */
+bool audio_busy(void);
+/* 科幻滑音：进度 0~100 映射到音高，内部做平滑滑音 */
+void audio_play_beep(void);   /* 合成的"滴滴"提示音 */
+void audio_tone_begin(void);
+void audio_tone_progress(int pct);
+void audio_tone_end(void);   /* 正在播放（此时不要刷屏） */
 void audio_play(int clip_id);         /* 非阻塞：入队播放 */
 void audio_stop(void);
 void audio_test_tone(int ms);

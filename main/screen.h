@@ -27,4 +27,4 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
                   int tilt_deg, bool bow_up);
 void screen_calib(const cal_t *c, int batt_pct);
 /* focus: 0=亮度 1=音量 */
-void screen_setup(int focus, int bl_pct, int vol_pct, int batt_pct);
+void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec, int batt_pct);

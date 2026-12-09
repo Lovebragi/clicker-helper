@@ -63,6 +63,7 @@ static int s_focus;              /* 0 = Start, 1 = Calib, 2 = Setup */
 static int s_setup_focus;        /* Setup 页里 0 = 亮度, 1 = 音量 */
 static int s_bl_pct = 100;
 static int s_vol_pct = 90;
+static int s_off_sec = 15;   /* 自动熄屏：0=关，15/30/60 秒 */
 
 static hx_view_t s_view;
 static int64_t s_last_prompt_ms;
@@ -101,14 +102,16 @@ static const struct {
 static void ui_load(void)
 {
     nvs_handle_t h;
-    uint8_t bl = 100, vol = 90;
+    uint8_t bl = 100, vol = 90, tmo = 15;
     if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "bl", &bl);
         nvs_get_u8(h, "vol", &vol);
+        nvs_get_u8(h, "tmo", &tmo);
         nvs_close(h);
     }
     s_bl_pct = (bl >= 20 && bl <= 100) ? bl : 100;
     s_vol_pct = (vol >= 20 && vol <= 100) ? vol : 90;
+    s_off_sec = (tmo == 0 || tmo == 15 || tmo == 30 || tmo == 60) ? tmo : 15;
 }
 
 static void ui_save(void)
@@ -117,6 +120,7 @@ static void ui_save(void)
     if (nvs_open("ui", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "bl", (uint8_t)s_bl_pct);
     nvs_set_u8(h, "vol", (uint8_t)s_vol_pct);
+    nvs_set_u8(h, "tmo", (uint8_t)s_off_sec);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -384,9 +388,14 @@ void app_main(void)
                 if (s_setup_focus == 0) {
                     s_bl_pct = next_pct(s_bl_pct);
                     lcd_set_backlight(s_bl_pct);
-                } else {
+                } else if (s_setup_focus == 1) {
                     s_vol_pct = next_pct(s_vol_pct);
                     audio_set_volume(s_vol_pct);
+                } else {
+                    /* 15 -> 30 -> 60 -> 关 -> 15 */
+                    s_off_sec = (s_off_sec == 15) ? 30 : (s_off_sec == 30) ? 60 : (s_off_sec == 60) ? 0 : 15;
+                    s_idle_cnt = 0;                 /* 改完重新计时 */
+                    if (s_screen_off) { lcd_panel_on(true); lcd_set_backlight(s_bl_pct); s_screen_off = false; }
                 }
                 ui_save();
                 ESP_LOGI(TAG, "setup: brightness=%d%% volume=%d%%", s_bl_pct, s_vol_pct);
@@ -412,7 +421,7 @@ void app_main(void)
                 ESP_LOGI(TAG, "focus %d", s_focus);
                 dirty = true;
             } else if (s_screen == SCR_SETUP) {
-                s_setup_focus = (s_setup_focus + 1) % 2;
+                s_setup_focus = (s_setup_focus + 1) % 3;
                 ESP_LOGI(TAG, "setup focus %d", s_setup_focus);
                 dirty = true;
             }
@@ -451,20 +460,14 @@ void app_main(void)
                 if (s_screen == SCR_START) {
                     uint32_t sev = shot_feed(s_view.delta, now / 1000, cal_span(), (int)s_imu_tilt);
                     if (sev & SHOT_EV_NOCK)    audio_play(CLIP_ID_NOCK);
-                    /* 百分比提示：进度条在最后 0.3~0.5 s 里会连跨好几档，
-                       所以 700 ms 内只播最高的一档，避免"五十…六十…"互相打断 */
-                    uint32_t pct_ev = sev & (SHOT_EV_50 | SHOT_EV_60 | SHOT_EV_70 |
-                                             SHOT_EV_80 | SHOT_EV_90);
-                    if (pct_ev && (now / 1000 - s_last_prompt_ms) > 700) {
-                        s_last_prompt_ms = now / 1000;
-                        if (pct_ev & SHOT_EV_90)      audio_play(CLIP_ID_90);
-                        else if (pct_ev & SHOT_EV_80) audio_play(CLIP_ID_80);
-                        else if (pct_ev & SHOT_EV_70) audio_play(CLIP_ID_70);
-                        else if (pct_ev & SHOT_EV_60) audio_play(CLIP_ID_60);
-                        else                          audio_play(CLIP_ID_50);
+                    /* 百分比改成连续滑音：音高跟着进度走，越接近 100% 越高 */
+                    if (sev & SHOT_EV_CONTACT) audio_tone_begin();
+                    if (shot_state() == SHOT_FILL) audio_tone_progress(shot_progress());
+                    if (sev & SHOT_EV_DONE) {
+                        audio_tone_end();
+                        audio_play_beep();              /* 撒放：合成的"滴滴" */
+                        ESP_LOGI(TAG, "shot finished 100%%");
                     }
-                    if (sev & SHOT_EV_95)      audio_play(CLIP_ID_FINAL);
-                    if (sev & SHOT_EV_DONE)    ESP_LOGI(TAG, "shot finished 100%%");
                     dirty = true;
                 }
             }
@@ -506,7 +509,7 @@ void app_main(void)
         s_prev_delta = s_view.delta;
         if (!s_screen_off) {
             s_idle_cnt++;
-            if (s_idle_cnt * LOOP_MS > IDLE_OFF_MS) {
+            if (s_off_sec > 0 && s_idle_cnt * LOOP_MS > s_off_sec * 1000) {
                 lcd_set_backlight(0);
                 lcd_panel_on(false);
                 s_screen_off = true;
@@ -521,7 +524,7 @@ void app_main(void)
         }
 
         /* ---- 画屏 ---- */
-        if (lcd_ok && !s_screen_off && !audio_busy()) {
+        if (lcd_ok && !s_screen_off) {
             int pct = power_batt_percent(s_bat_mv);
             switch (s_screen) {
             case SCR_START:
@@ -537,7 +540,7 @@ void app_main(void)
                 break;
             case SCR_SETUP:
                 if (dirty || now - menu_t0 > 500000) {
-                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, pct);
+                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, pct);
                     dirty = false;
                     menu_t0 = now;
                 }

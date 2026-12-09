@@ -18,7 +18,11 @@
 
 static const char *TAG = "shot";
 
-#define NOCK_PCT        0.35f   /* 搭箭：|delta| 超过 span 的 35% */
+#define NOCK_OPEN_PCT   0.35f   /* 响片被掰开：|a| 超过 span 的 35%（只是"掰开"，不算搭箭） */
+#define NOCK_BAND_LO    450000  /* 压在箭杆上时的读数下沿（实测 0.5~0.7M 游动） */
+#define NOCK_BAND_HI    780000  /* 上沿 */
+#define NOCK_HOLD_MS    1500    /* 在带内连续保持这么久才算搭箭 */
+#define NOCK_LOST_PCT   0.08f   /* 掉到 8% span 以下 = 响片回弹，回到 IDLE */
 #define RISE_PCT        0.015f  /* 接触：比平台高 1.5% */
 #define RISE_SAMPLES    3
 #define DROP_SPAN_PCT   0.15f   /* 撒放：单步跌幅下限（相对 span） */
@@ -33,6 +37,7 @@ static int     s_progress;
 static int     s_marks;
 static int64_t s_t_state;
 static int64_t s_t_contact;
+static int64_t s_t_hold;      /* 进入“压在箭杆上”的起始时刻 */
 static int     s_rise_cnt;
 static int32_t s_prev;
 static int32_t s_rel_milli = 740;
@@ -56,6 +61,7 @@ void shot_reset(void)
     s_prev = 0;
     s_t_state = 0;
     s_t_contact = 0;
+    s_t_hold = 0;
     s_rest = 0;
     s_rest_init = false;
     s_shot_max = 0;
@@ -91,15 +97,42 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
 
     switch (s_state) {
     case SHOT_IDLE:
-        if ((float)a > span * NOCK_PCT) {
-            s_state = SHOT_NOCKED;
+        if ((float)a > span * NOCK_OPEN_PCT) {
+            /* 只说明响片被掰开了，还要等它压在箭杆上稳定住 */
+            s_state = SHOT_OPENED;
             s_t_state = now_ms;
+            s_t_hold = 0;
             s_plateau = a;
             s_rise_cnt = 0;
-            ev |= SHOT_EV_NOCK;
-            ESP_LOGI(TAG, "nock: %ld", (long)a);
+            ESP_LOGI(TAG, "clicker opened: %ld", (long)a);
         }
         break;
+
+    case SHOT_OPENED: {
+        bool in_band = (a >= NOCK_BAND_LO && a <= NOCK_BAND_HI);
+        if (in_band) {
+            if (s_t_hold == 0) {
+                s_t_hold = now_ms;
+                ESP_LOGI(TAG, "on shaft: %ld (hold %d ms)", (long)a, NOCK_HOLD_MS);
+            } else if (now_ms - s_t_hold >= NOCK_HOLD_MS) {
+                s_state = SHOT_NOCKED;
+                s_t_state = now_ms;
+                s_plateau = a;
+                s_rise_cnt = 0;
+                ESP_LOGI(TAG, "nocked: held %ld ms at %ld", (long)(now_ms - s_t_hold), (long)a);
+                s_t_hold = 0;
+                ev |= SHOT_EV_NOCK;
+            }
+        } else {
+            if (s_t_hold) ESP_LOGI(TAG, "left band: %ld (reset hold)", (long)a);
+            s_t_hold = 0;
+            if ((float)a < span * NOCK_LOST_PCT) {
+                s_state = SHOT_IDLE;
+                ESP_LOGI(TAG, "nock aborted, a=%ld", (long)a);
+            }
+        }
+        break;
+    }
 
     case SHOT_NOCKED:
         if (now_ms - s_t_state < 400) {

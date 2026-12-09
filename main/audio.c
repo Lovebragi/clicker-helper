@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "board.h"
@@ -30,6 +31,7 @@ static esp_codec_dev_handle_t s_dev;
 static QueueHandle_t s_q;
 static bool s_ok;
 static volatile bool s_busy;   /* 正在播 */
+static TaskHandle_t s_tone_task_h;
 static volatile bool s_abort;     /* 新提示音抢占正在播的 */
 static volatile int s_playing;
 static int s_vol = 90;
@@ -59,35 +61,162 @@ static bool write_pcm(const void *buf, size_t bytes)
     return true;
 }
 
-static void play_clip(int id)
+
+/* ---------------- 科幻滑音（代替百分比语音） ---------------- */
+
+/* 嵌入的 sci-fi 充能音效（16 kHz 单声道 int16，0~7.7 s） */
+extern const uint8_t sfx_charge_start[] asm("_binary_sfx_charge_bin_start");
+extern const uint8_t sfx_charge_end[]   asm("_binary_sfx_charge_bin_end");
+static uint32_t charge_samples(void)
 {
-    if (!s_dev || id < 0 || id >= CLIP_COUNT) return;
+    return (uint32_t)((sfx_charge_end - sfx_charge_start) / 2);
+}
+
+#define TONE_F_MIN   180.0f     /* 0%   时的音高 */
+#define TONE_F_MAX   1500.0f    /* 100% 时的音高（约三个八度） */
+#define TONE_RATE    16000.0f
+
+static volatile bool s_tone_on;
+static volatile int  s_tone_pct;
+
+static void tone_task(void *arg)
+{
+    (void)arg;
+    static int16_t buf[256 * 2];
+    float pos = 0.0f, gain = 0.0f;
+    while (1) {
+        bool on = s_tone_on;
+        float pct = (float)s_tone_pct;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        const int16_t *pcm = (const int16_t *)sfx_charge_start;
+        uint32_t cn = charge_samples();
+
+        if (!on && gain < 0.002f) {          /* 完全静音后挂起 */
+            gain = 0.0f;
+            pos = 0.0f;
+            s_busy = false;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        s_busy = true;
+
+        /* 进度 0~90% → 素材 0~7.7 s，位置逐样本平滑跟随 →
+           拉得快时素材被"快进"（音调上扬），拉得慢时接近原速 */
+        float target = (pct > 90.0f ? 90.0f : pct) / 90.0f * (float)(cn > 2 ? cn - 2 : 0);
+
+        for (int i = 0; i < 256 && cn > 2; i++) {
+            pos += (target - pos) * 0.010f;
+            int i0 = (int)pos;
+            if (i0 < 0) i0 = 0;
+            if (i0 > (int)cn - 2) i0 = (int)cn - 2;
+            float fr = pos - (float)i0;
+            float v = ((1.0f - fr) * (float)pcm[i0] + fr * (float)pcm[i0 + 1]) / 32768.0f;
+            gain += ((on ? 1.0f : 0.0f) - gain) * 0.002f;   /* 约 30 ms 淡入/淡出 */
+            int32_t s = (int32_t)(v * gain * 30000.0f);
+            if (s > 30000) s = 30000;
+            if (s < -30000) s = -30000;
+            buf[2 * i] = (int16_t)s;
+            buf[2 * i + 1] = (int16_t)s;
+        }
+        if (!write_pcm(buf, sizeof(buf))) {
+            s_tone_on = false;
+        }
+    }
+}
+
+void audio_tone_begin(void)
+{
+    if (!s_ok) return;
+    if (!s_tone_task_h) {
+        xTaskCreate(tone_task, "tone", 4096, NULL, 4, &s_tone_task_h);
+    }
+    s_tone_pct = 0;
+    s_tone_on = true;
+}
+
+void audio_tone_progress(int pct) { s_tone_pct = pct; }
+void audio_tone_end(void) { s_tone_on = false; }
+
+
+/* ---------------- 合成的"滴滴"提示音（代替素材里的 1.2 s） ---------------- */
+#define BEEP_ID 100
+static int16_t *s_beep;
+static uint32_t s_beep_n;
+
+/* 6 声电子滴：音高 3350 Hz、每声 90 ms、间隔 92 ms
+   （参数是从原来那段 1.2 s 素材里实测出来的） */
+static void beep_build(void)
+{
+    if (s_beep) return;
+    const int sr = CLIP_RATE;
+    const int on = sr * 90 / 1000;
+    const int gap = sr * 92 / 1000;
+    const int count = 6;
+    uint32_t total = (uint32_t)(count * on + (count - 1) * gap + sr * 5 / 1000);
+    s_beep = calloc(total, sizeof(int16_t));
+    if (!s_beep) return;
+    s_beep_n = total;
+
+    const float f0 = 3350.0f;
+    for (int k = 0; k < count; k++) {
+        int base = k * (on + gap);
+        for (int i = 0; i < on; i++) {
+            float t = (float)i / (float)sr;
+            float w = 2.0f * (float)M_PI * f0 * t;
+            float v = sinf(w) + 0.18f * sinf(2.0f * w) + 0.06f * sinf(3.0f * w);
+            float env = expf(-0.66f * (float)i / (float)on);   /* 轻微衰减，像原素材 */
+            if (i < 48) env *= (float)i / 48.0f;               /* 3 ms 起音，避免爆音 */
+            int32_t s = (int32_t)(v / 1.24f * env * 0.60f * 30000.0f);
+            s_beep[base + i] = (int16_t)s;
+        }
+    }
+}
+
+void audio_play_beep(void)
+{
+    if (!s_ok || !s_q) return;
+    int id = BEEP_ID;
+    xQueueSend(s_q, &id, 0);
+}
+
+static void play_samples(const int16_t *data, uint32_t n)
+{
+    if (!s_dev || !data) return;
     s_busy = true;
-    /* (I2C 操作已移出播放路径) */
-    const clip_t *c = &clip_table[id];
     const int chunk = 256;
     static int16_t st[512];
     uint32_t done = 0;
-    while (done < c->n) {
+    while (done < n) {
         if (s_abort) break;
-        int n = (c->n - done > (uint32_t)chunk) ? chunk : (int)(c->n - done);
-        for (int i = 0; i < n; i++) {          /* 单声道 -> 双声道 */
-            int16_t v = c->data[done + i];
+        int nchunk = (n - done > (uint32_t)chunk) ? chunk : (int)(n - done);
+        for (int i = 0; i < nchunk; i++) {          /* 单声道 -> 双声道 */
+            int16_t v = data[done + i];
             st[2 * i] = v;
             st[2 * i + 1] = v;
         }
-        if (!write_pcm(st, (size_t)n * 4)) break;
-        done += n;
+        if (!write_pcm(st, (size_t)nchunk * 4)) break;
+        done += nchunk;
     }
-    /* 200 ms 静音尾巴 + 停通道：不这么做，最后一条 DMA 描述符会被反复重播 */
+    /* 静音尾巴：避免最后一条 DMA 描述符被反复重播 */
     {
         static int16_t zero[512 * 2];
         for (int i = 0; i < 6; i++) {
             if (!write_pcm(zero, sizeof(zero))) break;
         }
     }
-    /* 通道保持常开（auto_clear 会输出静音），避免 GDMA 反复分配/释放 */
+    /* 通道常开（auto_clear 输出静音） */
     s_busy = false;
+}
+
+static void play_clip(int id)
+{
+    if (id == BEEP_ID) {
+        if (s_beep && s_beep_n) play_samples(s_beep, s_beep_n);
+        return;
+    }
+    if (id < 0 || id >= CLIP_COUNT) return;
+    play_samples(clip_table[id].data, clip_table[id].n);
 }
 
 /* 1 kHz 测试音（用来判断「codec/功放通不通」） */
@@ -108,14 +237,14 @@ void audio_test_tone(int ms)
         if (!write_pcm(st, (size_t)n * 4)) break;
         done += n;
     }
-    /* 200 ms 静音尾巴 + 停通道：不这么做，最后一条 DMA 描述符会被反复重播 */
+    /* 静音尾巴：避免最后一条 DMA 描述符被反复重播 */
     {
         static int16_t zero[512 * 2];
         for (int i = 0; i < 6; i++) {
             if (!write_pcm(zero, sizeof(zero))) break;
         }
     }
-    /* 通道保持常开（auto_clear 会输出静音），避免 GDMA 反复分配/释放 */
+    /* 通道常开（auto_clear 输出静音） */
     s_busy = false;
 }
 
@@ -259,6 +388,8 @@ bool audio_init(i2c_master_bus_handle_t bus)
         }
         ESP_LOGI(TAG, "ES8311 init per M5Unified (MCLK=BCLK, 0x01=0xB5)");
     }
+
+    beep_build();
 
     s_q = xQueueCreate(8, sizeof(int));
     xTaskCreate(audio_task, "audio", 4096, NULL, 3, NULL);

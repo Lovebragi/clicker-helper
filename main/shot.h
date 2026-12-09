@@ -14,6 +14,7 @@
 
 typedef enum {
     SHOT_IDLE = 0,
+    SHOT_OPENED,      /* 响片被掰开，但还没确认压在箭杆上 */
     SHOT_NOCKED,
     SHOT_FILL,
     SHOT_DONE,
