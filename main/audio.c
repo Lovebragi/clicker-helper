@@ -13,6 +13,7 @@
 
 #include "board.h"
 #include "clips.h"
+#include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -27,7 +28,24 @@
 static const char *TAG = "audio";
 
 static i2s_chan_handle_t s_tx;
-static esp_codec_dev_handle_t s_dev;
+static i2c_master_dev_handle_t s_codec_i2c;
+
+/* 直接读写 ES8311 寄存器（不走 esp_codec_dev） */
+static bool codec_wr(uint8_t reg, uint8_t val)
+{
+    if (!s_codec_i2c) return false;
+    uint8_t b[2] = { reg, val };
+    return i2c_master_transmit(s_codec_i2c, b, 2, 100) == ESP_OK;
+}
+
+static int codec_rd(uint8_t reg)
+{
+    uint8_t v = 0;
+    if (!s_codec_i2c) return -1;
+    if (i2c_master_transmit_receive(s_codec_i2c, &reg, 1, &v, 1, 100) != ESP_OK) return -1;
+    return v;
+}
+
 static QueueHandle_t s_q;
 static bool s_ok;
 static volatile bool s_busy;   /* 正在播 */
@@ -44,17 +62,18 @@ static int s_vol = 90;
 static bool write_pcm(const void *buf, size_t bytes)
 {
     if (!s_tx) return false;
-    size_t written = bytes;
+    size_t written = 0;
     int64_t t0 = esp_timer_get_time();
-    int e = esp_codec_dev_write(s_dev, (void *)buf, (int)bytes);
+    esp_err_t e = i2s_channel_write(s_tx, buf, bytes, &written, pdMS_TO_TICKS(200));
     int64_t dt_us = esp_timer_get_time() - t0;
     static int slow_logged;
     if (dt_us > 50000 && slow_logged < 5) {
         slow_logged++;
         ESP_LOGW(TAG, "i2s write slow: %lld us for %u B", (long long)dt_us, (unsigned)bytes);
     }
-    if (e != ESP_CODEC_DEV_OK) {
-        ESP_LOGW(TAG, "codec write failed (%d), audio disabled", e);
+    if (e != ESP_OK || written != bytes) {
+        ESP_LOGW(TAG, "i2s write failed (%s, %u/%u), audio disabled",
+                 esp_err_to_name(e), (unsigned)written, (unsigned)bytes);
         s_ok = false;
         return false;
     }
@@ -73,7 +92,7 @@ static uint32_t charge_samples(void)
 }
 
 #define TONE_F_MIN   180.0f     /* 0%   时的音高 */
-#define TONE_F_MAX   1500.0f    /* 100% 时的音高（约三个八度） */
+#define TONE_F_MAX   3182.5f    /* 90% 时的音高：比滴滴声(3350)低 5%，便于区分 */
 #define TONE_RATE    16000.0f
 
 static volatile bool s_tone_on;
@@ -83,37 +102,42 @@ static void tone_task(void *arg)
 {
     (void)arg;
     static int16_t buf[256 * 2];
-    float pos = 0.0f, gain = 0.0f;
+    float phase = 0.0f, phase2 = 0.0f, f = TONE_F_MIN, gain = 0.0f;
     while (1) {
         bool on = s_tone_on;
         float pct = (float)s_tone_pct;
         if (pct < 0) pct = 0;
         if (pct > 100) pct = 100;
-        const int16_t *pcm = (const int16_t *)sfx_charge_start;
-        uint32_t cn = charge_samples();
-
-        if (!on && gain < 0.002f) {          /* 完全静音后挂起 */
+            if (!on && gain < 0.002f) {          /* 完全静音后挂起 */
             gain = 0.0f;
-            pos = 0.0f;
+            phase = 0.0f;
+            phase2 = 0.0f;
+            f = TONE_F_MIN;
             s_busy = false;
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         s_busy = true;
 
-        /* 进度 0~90% → 素材 0~7.7 s，位置逐样本平滑跟随 →
-           拉得快时素材被"快进"（音调上扬），拉得慢时接近原速 */
-        float target = (pct > 90.0f ? 90.0f : pct) / 90.0f * (float)(cn > 2 ? cn - 2 : 0);
+        /* 指数映射；90% 时到达 3350 Hz（与滴滴声同音高），之后不再升高 */
+        float q = (pct > 90.0f ? 90.0f : pct) / 90.0f;
+        float ft = TONE_F_MIN * powf(TONE_F_MAX / TONE_F_MIN, q);
 
-        for (int i = 0; i < 256 && cn > 2; i++) {
-            pos += (target - pos) * 0.010f;
-            int i0 = (int)pos;
-            if (i0 < 0) i0 = 0;
-            if (i0 > (int)cn - 2) i0 = (int)cn - 2;
-            float fr = pos - (float)i0;
-            float v = ((1.0f - fr) * (float)pcm[i0] + fr * (float)pcm[i0 + 1]) / 32768.0f;
-            gain += ((on ? 1.0f : 0.0f) - gain) * 0.002f;   /* 约 30 ms 淡入/淡出 */
-            int32_t s = (int32_t)(v * gain * 30000.0f);
+        for (int i = 0; i < 256; i++) {
+            /* 逐样本追踪目标频率 → 连续滑音，没有台阶 */
+            f += (ft - f) * 0.0008f;
+            phase += f / TONE_RATE;
+            if (phase >= 1.0f) phase -= 1.0f;
+            phase2 += (f * 1.004f) / TONE_RATE;     /* 轻微失谐，增加厚度 */
+            if (phase2 >= 1.0f) phase2 -= 1.0f;
+
+            float w = 2.0f * (float)M_PI * phase;
+            float w2 = 2.0f * (float)M_PI * phase2;
+            float v = 0.55f * sinf(w) + 0.22f * sinf(2.0f * w) + 0.10f * sinf(3.0f * w)
+                    + 0.13f * sinf(w2);
+
+            gain += ((on ? 1.0f : 0.0f) - gain) * 0.002f;   /* ~30 ms 淡入淡出 */
+            int32_t s = (int32_t)(v * gain * 13000.0f);   /* 滑音音量：之前 26000，按需求降到一半 */
             if (s > 30000) s = 30000;
             if (s < -30000) s = -30000;
             buf[2 * i] = (int16_t)s;
@@ -128,6 +152,7 @@ static void tone_task(void *arg)
 void audio_tone_begin(void)
 {
     if (!s_ok) return;
+    ESP_LOGI(TAG, "tone begin");
     if (!s_tone_task_h) {
         xTaskCreate(tone_task, "tone", 4096, NULL, 4, &s_tone_task_h);
     }
@@ -136,7 +161,7 @@ void audio_tone_begin(void)
 }
 
 void audio_tone_progress(int pct) { s_tone_pct = pct; }
-void audio_tone_end(void) { s_tone_on = false; }
+void audio_tone_end(void) { if (s_tone_on) ESP_LOGI(TAG, "tone end"); s_tone_on = false; }
 
 
 /* ---------------- 合成的"滴滴"提示音（代替素材里的 1.2 s） ---------------- */
@@ -175,15 +200,29 @@ static void beep_build(void)
 
 void audio_play_beep(void)
 {
-    if (!s_ok || !s_q) return;
+    if (!s_ok || !s_q) {
+        ESP_LOGW(TAG, "beep: audio not ready (ok=%d q=%p)", (int)s_ok, (void *)s_q);
+        return;
+    }
     int id = BEEP_ID;
-    xQueueSend(s_q, &id, 0);
+    BaseType_t r = xQueueSend(s_q, &id, 0);
+    ESP_LOGI(TAG, "beep queued (%d), n=%u", (int)r, (unsigned)s_beep_n);
 }
 
 static void play_samples(const int16_t *data, uint32_t n)
 {
-    if (!s_dev || !data) return;
+    if (!s_ok || !data) return;
     s_busy = true;
+    ESP_LOGI(TAG, "play %u samples", (unsigned)n);
+
+    /* 前导 120 ms 静音：codec/功放上电后前几十毫秒的声音会被吃掉 */
+    {
+        static int16_t pre[512 * 2];
+        for (int i = 0; i < 4; i++) {
+            if (!write_pcm(pre, sizeof(pre))) break;
+        }
+    }
+
     const int chunk = 256;
     static int16_t st[512];
     uint32_t done = 0;
@@ -206,6 +245,7 @@ static void play_samples(const int16_t *data, uint32_t n)
         }
     }
     /* 通道常开（auto_clear 输出静音） */
+    ESP_LOGI(TAG, "play done");
     s_busy = false;
 }
 
@@ -222,7 +262,7 @@ static void play_clip(int id)
 /* 1 kHz 测试音（用来判断「codec/功放通不通」） */
 void audio_test_tone(int ms)
 {
-    if (!s_dev) return;
+    if (!s_ok) return;
     const int sr = CLIP_RATE;
     int16_t st[2 * 128];
     int total = sr * ms / 1000;
@@ -245,6 +285,7 @@ void audio_test_tone(int ms)
         }
     }
     /* 通道常开（auto_clear 输出静音） */
+    ESP_LOGI(TAG, "play done");
     s_busy = false;
 }
 
@@ -271,6 +312,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
     power_spk_enable(true);
 
     /* 2) I2S0 TX：16 kHz，MCLK = 256 × 16 kHz = 4.096 MHz */
+    ESP_LOGI(TAG, "init step: i2s_new_channel");
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 12;
     chan_cfg.dma_frame_num = 512;
@@ -282,6 +324,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
         return false;
     }
 
+    ESP_LOGI(TAG, "init step: init_std_mode");
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(CLIP_RATE),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
@@ -301,6 +344,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
         ESP_LOGE(TAG, "i2s init std: %s", esp_err_to_name(err));
         return false;
     }
+    ESP_LOGI(TAG, "init step: channel_enable");
     err = i2s_channel_enable(s_tx);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "i2s enable: %s", esp_err_to_name(err));
@@ -308,88 +352,46 @@ bool audio_init(i2c_master_bus_handle_t bus)
     }
 
     /* 3) 控制接口（I2C）+ 数据接口（I2S） */
-    audio_codec_i2c_cfg_t i2c_cfg = {
-        .port = 0,
-        .addr = ES8311_CODEC_DEFAULT_ADDR,
-        .bus_handle = bus,
+    /* 3) ES8311：自己用 I2C 配置（M5Unified 官方序列），不用 esp_codec_dev */
+    i2c_device_config_t cdev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = 0x18,
+        .scl_speed_hz = 100000,
     };
-    const audio_codec_ctrl_if_t *ctrl = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    if (!ctrl) {
-        ESP_LOGE(TAG, "i2c ctrl if failed");
-        return false;
-    }
-    audio_codec_i2s_cfg_t i2s_cfg = {
-        .port = I2S_NUM_0,
-        .rx_handle = NULL,
-        .tx_handle = s_tx,
-    };
-    const audio_codec_data_if_t *data = audio_codec_new_i2s_data(&i2s_cfg);
-    if (!data) {
-        ESP_LOGE(TAG, "i2s data if failed");
+    esp_err_t cerr = i2c_master_bus_add_device(bus, &cdev_cfg, &s_codec_i2c);
+    if (cerr != ESP_OK) {
+        ESP_LOGE(TAG, "codec i2c add failed: %s", esp_err_to_name(cerr));
         return false;
     }
 
-    es8311_codec_cfg_t es_cfg = {
-        .ctrl_if = ctrl,
-        .gpio_if = NULL,
-        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
-        .pa_pin = -1,           /* 功放由 PMIC 控制，不走 GPIO */
-        .pa_reverted = false,
-        .master_mode = false,   /* ESP32 是 I2S 主机 */
-        .use_mclk = false,   /* 官方：MCLK=BCLK（0x01=0xB5） */
-        .digital_mic = false,
-        .invert_mclk = false,
-        .invert_sclk = false,
-        .no_dac_ref = false,
-        .mclk_div = 256,
+    static const uint8_t k_init[][2] = {
+        {0x00, 0x80},   /* RESET / CSM power on */
+        {0x01, 0xB5},   /* CLOCK_MANAGER / MCLK = BCLK */
+        {0x02, 0x18},   /* CLOCK_MANAGER / MULT_PRE = 3 */
+        {0x03, 0x10},   /* CLOCK_MANAGER */
+        {0x09, 0x0C},   /* SDP_IN: I2S, 16 bit  ← 关键 */
+        {0x0A, 0x0C},   /* SDP_OUT: I2S, 16 bit ← 关键 */
+        {0x0C, 0x00},
+        {0x0D, 0x01},   /* SYSTEM / power up analog */
+        {0x0E, 0x02},
+        {0x12, 0x00},   /* SYSTEM / power-up DAC */
+        {0x13, 0x10},   /* SYSTEM / enable output to HP drive */
+        {0x14, 0x1A},
+        {0x17, 0xBF},
+        {0x1C, 0x6A},
+        {0x32, 0xBF},   /* DAC volume = 0 dB（后面按设置再写） */
+        {0x37, 0x08},   /* bypass DAC equalizer */
     };
-    const audio_codec_if_t *codec = es8311_codec_new(&es_cfg);
-    if (!codec) {
-        ESP_LOGE(TAG, "es8311 new failed");
-        return false;
+    int failed = 0;
+    for (int i = 0; i < (int)(sizeof(k_init) / sizeof(k_init[0])); i++) {
+        if (!codec_wr(k_init[i][0], k_init[i][1])) failed++;
     }
+    ESP_LOGI(TAG, "ES8311 configured directly (failed=%d), regs 00=%d 01=%d 02=%d 32=%d",
+             failed, codec_rd(0x00), codec_rd(0x01), codec_rd(0x02), codec_rd(0x32));
 
-    esp_codec_dev_cfg_t dev_cfg = {
-        .codec_if = codec,
-        .data_if = data,
-        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
-    };
-    s_dev = esp_codec_dev_new(&dev_cfg);
-    if (!s_dev) {
-        ESP_LOGE(TAG, "codec dev new failed");
-        return false;
-    }
-
-    esp_codec_dev_sample_info_t fs = {
-        .bits_per_sample = 16,
-        .channel = 2,          /* 双声道更保险：单声道在 ES8311 上可能落到空槽 */
-        .sample_rate = CLIP_RATE,
-    };
-    err = esp_codec_dev_open(s_dev, &fs);
-    if (err != ESP_CODEC_DEV_OK) {
-        ESP_LOGE(TAG, "codec open failed %d", err);
-        return false;
-    }
-
-    /* 按 M5Unified 的 StickS3 官方序列覆盖（MCLK=BCLK 那套） */
-    {
-        static const uint8_t k_init[][2] = {
-            {0x00, 0x80},   /* RESET / CSM power on */
-            {0x01, 0xB5},   /* CLOCK_MANAGER / MCLK = BCLK */
-            {0x02, 0x18},   /* CLOCK_MANAGER / MULT_PRE = 3 */
-            {0x0D, 0x01},   /* SYSTEM / power up analog */
-            {0x12, 0x00},   /* SYSTEM / power-up DAC */
-            {0x13, 0x10},   /* SYSTEM / enable output to HP drive */
-            {0x32, 0xBF},   /* DAC volume = 0 dB */
-            {0x37, 0x08},   /* bypass DAC equalizer */
-        };
-        for (int i = 0; i < (int)(sizeof(k_init) / sizeof(k_init[0])); i++) {
-            esp_codec_dev_write_reg(s_dev, k_init[i][0], k_init[i][1]);
-        }
-        ESP_LOGI(TAG, "ES8311 init per M5Unified (MCLK=BCLK, 0x01=0xB5)");
-    }
-
+    ESP_LOGI(TAG, "init step: beep_build");
     beep_build();
+    ESP_LOGI(TAG, "init step: beep done n=%u", (unsigned)s_beep_n);
 
     s_q = xQueueCreate(8, sizeof(int));
     xTaskCreate(audio_task, "audio", 4096, NULL, 3, NULL);
@@ -403,7 +405,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
         int pos = 0;
         for (int i = 0; i < (int)(sizeof(regs) / sizeof(regs[0])); i++) {
             v = -1;
-            int err2 = esp_codec_dev_read_reg(s_dev, regs[i], &v);
+            int err2 = (v = codec_rd(regs[i]), v < 0 ? -1 : 0);
             pos += snprintf(line + pos, sizeof(line) - pos, "%02x=%s%02x ",
                             regs[i], err2 == ESP_CODEC_DEV_OK ? "" : "?", v & 0xff);
             if (pos > (int)sizeof(line) - 12) break;
@@ -447,7 +449,7 @@ void audio_set_volume(int pct)
     if (pct > 100) pct = 100;
     s_vol = pct;
     if (!power_usb_present() && pct > VOL_LIMIT_BAT) pct = VOL_LIMIT_BAT;
-    if (!s_dev) return;
+    if (!s_ok) return;
     /* esp_codec_dev_set_out_vol() 的 0~100 映射在这个 codec 上几乎是平的
        （实测 20% 反而比 85% 还响），所以直接写 ES8311 的 DAC 音量寄存器：
        20% -> -30 dB, 100% -> 0 dB（线性 dB） */
@@ -456,7 +458,7 @@ void audio_set_volume(int pct)
     int reg = (int)((db + 95.5f) * 255.0f / 127.5f);
     if (reg < 0) reg = 0;
     if (reg > 255) reg = 255;
-    esp_codec_dev_write_reg(s_dev, 0x32, reg);
+    codec_wr(0x32, (uint8_t)reg);
     ESP_LOGI(TAG, "volume %d%% -> reg 0x32=0x%02x (%.1f dB)", pct, reg, db);
 }
 

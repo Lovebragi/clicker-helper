@@ -22,6 +22,7 @@ enum {
     CLIP_ID_90,
     CLIP_ID_FINAL,      /* 视频前 1.2 s */
     CLIP_ID_WELCOME,    /* 欢迎使用响片小帮手 */
+    CLIP_ID_RELAX,      /* 请放松（拉弓过久时温柔提示） */
 };
 
 bool audio_init(i2c_master_bus_handle_t bus);

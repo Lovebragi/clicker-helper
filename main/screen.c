@@ -96,7 +96,7 @@ void screen_menu(const hx_view_t *v, int focus, int batt_pct)
 /* ---------------- Start（横屏，HX711 实时） ---------------- */
 
 void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
-                  int tilt_deg, bool bow_up)
+                  int tilt_deg, bool bow_up, bool paused)
 {
     /* 竖屏 + 180° 翻转：设备倒立绑在弓把上时文字正读，进度条沿设备长轴 */
     lcd_set_portrait_flip(true);
@@ -163,6 +163,15 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
     else if (state == 4) hint = "release";
     lcd_text(hint, tx, by + 76, 1, st_col, (int)C_BG);
 
+    if (paused) {
+        /* 整屏暂停画面，避免和读数文字重叠 */
+        lcd_clear(C_BG);
+        header_bar("PAUSE", "");
+        lcd_text_center(lcd_width() / 2, 90, 2, C_YELLOW, (int)C_BG, "PAUSED");
+        lcd_text_center(lcd_width() / 2, 140, 1, C_DIM, (int)C_BG, "K1: resume");
+        lcd_text_center(lcd_width() / 2, 158, 1, C_DIM, (int)C_BG, "2xK1: menu");
+    }
+
     snprintf(buf, sizeof(buf), "now");
     lcd_text(buf, tx, by + 104, 1, C_DIM, (int)C_BG);
     snprintf(buf, sizeof(buf), "%ld", (long)v->delta);
@@ -189,67 +198,77 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
 
 void screen_calib(const cal_t *c, int batt_pct)
 {
-    lcd_set_landscape(true);
+    /* 与 Start 页一致：竖屏 + 180° 翻转 */
+    lcd_set_portrait_flip(true);
+    lcd_set_landscape(false);
     lcd_clear(C_BG);
 
     char buf[40];
     char b[8];
-    char right[32];
+    char right[24];
     batt_text(b, sizeof(b), batt_pct);
-    snprintf(right, sizeof(right), "%d/%d  %s", c->shot, CAL_SHOTS, b);
+    snprintf(right, sizeof(right), "%d/%d %s", c->shot, CAL_SHOTS, b);
     header_bar("CALIB", right);
 
+    const int cx = lcd_width() / 2;
+
     switch (c->state) {
+    case CAL_CONFIRM: {
+        lcd_text_center(cx, 76, 2, C_TEXT, (int)C_BG, "RECAL?");
+        lcd_text_center(cx, 116, 1, C_DIM, (int)C_BG, "6 shots");
+        lcd_text_center(cx, 150, 1, C_ACCENT, (int)C_BG, "K1: yes");
+        lcd_text_center(cx, 168, 1, C_DIM, (int)C_BG, "K2: cancel");
+        break;
+    }
     case CAL_REC: {
-        /* 实时值 + 本次计数 */
         snprintf(buf, sizeof(buf), "%ld", (long)c->cur);
         int len = (int)strlen(buf);
-        int scale = (len <= 4) ? 4 : (len <= 6 ? 3 : 2);
-        lcd_text(buf, 8, 22, scale, c->cur < 0 ? C_ORANGE : C_TEXT, (int)C_BG);
-        lcd_text("REC", 8, 60, 2, C_RED, (int)C_BG);
-        snprintf(buf, sizeof(buf), "%.1fs  n %d", (double)(c->dur_ms / 1000.0), c->samples);
-        lcd_text(buf, 60, 60, 1, C_TEXT, (int)C_BG);
+        int scale = (len <= 7) ? 3 : 2;
+        lcd_text(buf, 8, 40, scale, c->cur < 0 ? C_ORANGE : C_TEXT, (int)C_BG);
+        lcd_text("REC", 8, 92, 2, C_RED, (int)C_BG);
+        snprintf(buf, sizeof(buf), "%.1fs n%d", (double)(c->dur_ms / 1000.0), c->samples);
+        lcd_text(buf, 50, 92, 1, C_TEXT, (int)C_BG);
         snprintf(buf, sizeof(buf), "peak %ld", (long)c->peak);
-        lcd_text_right(buf, lcd_width() - 6, 60, 1, C_DIM, (int)C_BG);
-        lcd_text("  nock -> draw -> release  ", 6, 96, 1, C_DIM, (int)C_BG);
-        lcd_text("K1: stop recording", 6, 114, 1, C_ACCENT, (int)C_BG);
+        lcd_text(buf, 8, 116, 1, C_DIM, (int)C_BG);
+        lcd_text_center(cx, 150, 1, C_DIM, (int)C_BG, "nock draw click");
+        lcd_text_center(cx, 168, 1, C_ACCENT, (int)C_BG, "K1: stop");
         break;
     }
     case CAL_SHOT_DONE: {
-        lcd_text_center(lcd_width() / 2, 30, 2, C_GREEN, (int)C_BG, "SHOT OK");
-        snprintf(buf, sizeof(buf), "n %ld   %.1fs", (long)c->last_n,
+        lcd_text_center(cx, 64, 2, C_GREEN, (int)C_BG, "SHOT OK");
+        snprintf(buf, sizeof(buf), "n %ld  %.1fs", (long)c->last_n,
                  (double)(c->last_dur / 1000.0));
-        lcd_text_center(lcd_width() / 2, 60, 1, C_TEXT, (int)C_BG, buf);
+        lcd_text_center(cx, 104, 1, C_TEXT, (int)C_BG, buf);
         snprintf(buf, sizeof(buf), "peak %ld", (long)c->last_peak);
-        lcd_text_center(lcd_width() / 2, 74, 1, C_DIM, (int)C_BG, buf);
+        lcd_text_center(cx, 120, 1, C_DIM, (int)C_BG, buf);
         if (c->shot < CAL_SHOTS) {
-            snprintf(buf, sizeof(buf), "K1: start shot %d", c->shot + 1);
+            snprintf(buf, sizeof(buf), "K1: shot %d", c->shot + 1);
         } else {
             snprintf(buf, sizeof(buf), "K1: finish");
         }
-        lcd_text_center(lcd_width() / 2, 96, 1, C_ACCENT, (int)C_BG, buf);
-        lcd_text_center(lcd_width() / 2, 110, 1, C_DIM, (int)C_BG,
-                        "double K1 = finish now");
+        lcd_text_center(cx, 152, 1, C_ACCENT, (int)C_BG, buf);
+        lcd_text_center(cx, 170, 1, C_DIM, (int)C_BG, "2xK1: finish");
         break;
     }
     case CAL_ALL_DONE: {
-        lcd_text_center(lcd_width() / 2, 26, 2, C_GREEN, (int)C_BG, "CALIB DONE");
-        snprintf(buf, sizeof(buf), "span %ld  noise %ld", (long)c->span, (long)c->noise);
-        lcd_text_center(lcd_width() / 2, 56, 1, C_TEXT, (int)C_BG, buf);
-        lcd_text_center(lcd_width() / 2, 70, 1, c->saved ? C_GREEN : C_RED, (int)C_BG,
-                        c->saved ? "saved to flash" : "not saved");
-        lcd_text_center(lcd_width() / 2, 96, 1, C_DIM, (int)C_BG, "Start page now uses span");
-        lcd_text_center(lcd_width() / 2, 112, 1, C_ACCENT, (int)C_BG, "double K1 = back");
+        lcd_text_center(cx, 56, 2, C_GREEN, (int)C_BG, "CALIB");
+        lcd_text_center(cx, 82, 2, C_GREEN, (int)C_BG, "DONE");
+        snprintf(buf, sizeof(buf), "span %ld", (long)c->span);
+        lcd_text_center(cx, 118, 1, C_TEXT, (int)C_BG, buf);
+        snprintf(buf, sizeof(buf), "noise %ld", (long)c->noise);
+        lcd_text_center(cx, 134, 1, C_DIM, (int)C_BG, buf);
+        lcd_text_center(cx, 154, 1, c->saved ? C_GREEN : C_RED, (int)C_BG,
+                        c->saved ? "saved" : "NOT saved");
+        lcd_text_center(cx, 174, 1, C_ACCENT, (int)C_BG, "2xK1: back");
         break;
     }
     default: {   /* CAL_PROMPT */
-        snprintf(buf, sizeof(buf), "SHOT %d of %d", c->shot, CAL_SHOTS);
-        lcd_text_center(lcd_width() / 2, 30, 2, C_TEXT, (int)C_BG, buf);
-        lcd_text_center(lcd_width() / 2, 60, 1, C_DIM, (int)C_BG, "nock, draw, release");
-        lcd_text_center(lcd_width() / 2, 74, 1, C_DIM, (int)C_BG, "3 shots in total");
-        lcd_text_center(lcd_width() / 2, 96, 1, C_ACCENT, (int)C_BG, "K1: start recording");
-        lcd_text_center(lcd_width() / 2, 110, 1, C_DIM, (int)C_BG,
-                        "double K1 = finish now");
+        snprintf(buf, sizeof(buf), "SHOT %d/%d", c->shot, CAL_SHOTS);
+        lcd_text_center(cx, 64, 2, C_TEXT, (int)C_BG, buf);
+        lcd_text_center(cx, 104, 1, C_DIM, (int)C_BG, "nock, draw,");
+        lcd_text_center(cx, 120, 1, C_DIM, (int)C_BG, "release");
+        lcd_text_center(cx, 152, 1, C_ACCENT, (int)C_BG, "K1: start");
+        lcd_text_center(cx, 170, 1, C_DIM, (int)C_BG, "2xK1: finish");
         break;
     }
     }
@@ -299,6 +318,6 @@ void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec, int batt_pct)
     int blocks = off_sec <= 0 ? 0 : (off_sec >= 60 ? 5 : (off_sec >= 30 ? 3 : 1));
     setup_row(152, "Auto off", v, blocks, focus == 2);
 
-    footer_hint("K1:change K2:next", C_DIM);
+    footer_hint("K1:chg K2:next", C_DIM);
     lcd_flush();
 }

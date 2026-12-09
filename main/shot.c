@@ -18,16 +18,22 @@
 
 static const char *TAG = "shot";
 
-#define NOCK_OPEN_PCT   0.35f   /* 响片被掰开：|a| 超过 span 的 35%（只是"掰开"，不算搭箭） */
-#define NOCK_BAND_LO    450000  /* 压在箭杆上时的读数下沿（实测 0.5~0.7M 游动） */
-#define NOCK_BAND_HI    780000  /* 上沿 */
-#define NOCK_HOLD_MS    1500    /* 在带内连续保持这么久才算搭箭 */
-#define NOCK_LOST_PCT   0.08f   /* 掉到 8% span 以下 = 响片回弹，回到 IDLE */
-#define RISE_PCT        0.015f  /* 接触：比平台高 1.5% */
-#define RISE_SAMPLES    3
+/* 实测（当前装备）：静息读数≈负值；搭箭压在箭杆上 1.4~1.9M；手掰开 >2.0M */
+#define NOCK_BAND_LO    1350000 /* 搭箭区间下沿（delta 绝对值） */
+#define NOCK_BAND_HI    1950000 /* 搭箭区间上沿（delta 绝对值） */
+#define NOCK_OPEN_ABS   2000000 /* 掰开响片的判据 */
+#define NOCK_HOLD_MS    1500    /* 在搭箭区间里连续保持这么久才算搭箭 */
+#define NOCK_REST_ABS   500000  /* delta 低于这个值 = 回到静息 */
+#define NOCK_REBOUND_LEVEL 1000000 /* 读数掉到 100 万以下 = 响片回弹（搭箭/拉弓时都在 140 万以上） */
+#define NOCK_BAND_SLACK 120000  /* 区间容差：读数在动，留点余量 */
+#define RISE_PCT        0.040f  /* 接触：比平台高 4%（漂移约 0.1%，挡得住） */
+#define RISE_SAMPLES    4
 #define DROP_SPAN_PCT   0.15f   /* 撒放：单步跌幅下限（相对 span） */
 #define DROP_PEAK_PCT   0.10f   /* 撒放：单步跌幅下限（相对峰值） */
 #define FILL_TIMEOUT_MS 15000
+#define DRIFT_STEP_PCT  0.004f  /* 单样本变化小于 0.4% 量程 = 漂移，不算动作 */
+#define NOCK_SLOW_STEP  40      /* 慢跟随门限：单样本变化小于它才认为是漂移 */
+#define NOCK_SLOW_DIV   50      /* 基线时间常数 ≈ 50 样本 ≈ 5 秒 */
 
 static shot_state_t s_state;
 static int32_t s_plateau;
@@ -37,6 +43,12 @@ static int     s_progress;
 static int     s_marks;
 static int64_t s_t_state;
 static int64_t s_t_contact;
+static int32_t s_e_level;     /* 本箭推算的 e 电平 */
+static int32_t s_u_level;     /* 箭杆前端最低点 u（0% 基准） */
+static bool    s_u_fixed;     /* u 是否已经定住 */
+static bool    s_bow_ref_done;/* 举弓后是否已重取基线 */
+static int64_t s_t_bow_settle;/* 弓立起来稳定的起始时刻 */
+static int     s_pct_max;     /* 本箭达到过的最大进度 */
 static int64_t s_t_hold;      /* 进入“压在箭杆上”的起始时刻 */
 static int     s_rise_cnt;
 static int32_t s_prev;
@@ -46,7 +58,14 @@ static bool    s_rest_init;
 static int     s_tilt;        /* 最近一次倾角（度） */
 static bool    s_bow_up;
 static int32_t s_shot_max;   /* 这一箭的最大读数（用于在线学量程） */
+static int32_t s_a_ema;      /* |delta-rest| 的平滑值（抗抖动用） */
+static int32_t s_a_last;     /* 上次更新进度时的读数（死区判断用） */
+static int64_t s_t_log;      /* 调试日志节流 */
 static bool    s_have_prev;
+static bool    s_relax_done;   /* 这一箭是否已提示过放松 */
+static bool    s_bow_timer_on; /* 举弓计时是否在跑 */
+static bool    s_bow_was_up;   /* 这一箭是否举过弓（滴滴的前提） */
+static int64_t s_t_bow;        /* 举弓开始时刻 */
 
 static int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
 
@@ -58,10 +77,16 @@ void shot_reset(void)
     s_marks = 0;
     s_rise_cnt = 0;
     s_have_prev = false;
+    s_relax_done = false;
+    s_bow_timer_on = false;
+    s_e_level = 0;
+    s_pct_max = 0;
+    s_t_bow = 0;
     s_prev = 0;
     s_t_state = 0;
     s_t_contact = 0;
     s_t_hold = 0;
+    s_a_last = 0;
     s_rest = 0;
     s_rest_init = false;
     s_shot_max = 0;
@@ -86,7 +111,11 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         s_rest = delta;
         s_rest_init = true;
     } else if (s_state == SHOT_IDLE) {
-        s_rest += (delta - s_rest) / 16;
+        /* 只在真正“空载”时更新基线；delta 明显不在静息区就不动它。
+           之前无条件慢跟随，会把搭箭值（1.5M）当成静息，导致永远不触发。 */
+        if (iabs32(delta) < NOCK_REST_ABS) {
+            s_rest += (delta - s_rest) / 16;
+        }
     }
     /* 轻平滑，避免单点噪声让进度条抖 */
     static int32_t s_smooth;
@@ -95,40 +124,78 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
     if (a > s_shot_max) s_shot_max = a;
     if (s_state == SHOT_IDLE) s_shot_max = a;
 
+    /* 举弓计时：弓立起来就计时，连续 10 秒没撒放 → 提示放松（不看百分比） */
+    if (s_state == SHOT_NOCKED || s_state == SHOT_FILL) {
+        if (s_bow_up) {
+            s_bow_was_up = true;
+            if (!s_bow_timer_on) {
+                s_bow_timer_on = true;
+                s_t_bow = now_ms;
+                s_relax_done = false;
+            } else if (!s_relax_done && now_ms - s_t_bow > 10000) {
+                s_relax_done = true;
+                ev |= SHOT_EV_RELAX;
+                ESP_LOGI(TAG, "bow up %ld ms -> relax prompt", (long)(now_ms - s_t_bow));
+            }
+        } else {
+            /* 弓放下了：计时清零，下次举起重新算 */
+            s_bow_timer_on = false;
+        }
+    }
+
+    /* 慢跟随：搭箭静置时会蠕变/温漂，只有变化极慢时才让基线追上去；
+       一旦真正拉弓（每样本几千 counts）基线立刻停止跟随，信号完整保留 */
+    if (s_state == SHOT_IDLE || s_state == SHOT_OPENED || s_state == SHOT_NOCKED) {
+        int32_t step = delta - s_rest;
+        if (iabs32(step) < NOCK_SLOW_STEP) {
+            s_rest += step / NOCK_SLOW_DIV;
+        }
+    }
+
     switch (s_state) {
     case SHOT_IDLE:
-        if ((float)a > span * NOCK_OPEN_PCT) {
-            /* 只说明响片被掰开了，还要等它压在箭杆上稳定住 */
+    case SHOT_OPENED: {
+        /* 掰开响片（>2.0M）只说明"打开了"，不算搭箭 */
+        if (s_state == SHOT_IDLE && delta > NOCK_OPEN_ABS) {
             s_state = SHOT_OPENED;
             s_t_state = now_ms;
             s_t_hold = 0;
-            s_plateau = a;
-            s_rise_cnt = 0;
-            ESP_LOGI(TAG, "clicker opened: %ld", (long)a);
+            ESP_LOGI(TAG, "clicker opened: %ld", (long)delta);
+            break;
         }
-        break;
 
-    case SHOT_OPENED: {
-        bool in_band = (a >= NOCK_BAND_LO && a <= NOCK_BAND_HI);
-        if (in_band) {
+        /* 用 delta 绝对值（带符号）+ 400ms 平滑判断 */
+        s_a_ema += (delta - s_a_ema) / 4;
+        if (now_ms - s_t_log > 500) {
+            s_t_log = now_ms;
+            ESP_LOGI(TAG, "delta=%ld ema=%ld state=%d", (long)delta, (long)s_a_ema, (int)s_state);
+        }
+        int32_t am = s_a_ema;
+        if (am >= NOCK_BAND_LO - NOCK_BAND_SLACK && am <= NOCK_BAND_HI + NOCK_BAND_SLACK) {
             if (s_t_hold == 0) {
                 s_t_hold = now_ms;
-                ESP_LOGI(TAG, "on shaft: %ld (hold %d ms)", (long)a, NOCK_HOLD_MS);
+                ESP_LOGI(TAG, "on shaft: %ld (need %d ms)", (long)delta, NOCK_HOLD_MS);
             } else if (now_ms - s_t_hold >= NOCK_HOLD_MS) {
                 s_state = SHOT_NOCKED;
                 s_t_state = now_ms;
                 s_plateau = a;
                 s_rise_cnt = 0;
-                ESP_LOGI(TAG, "nocked: held %ld ms at %ld", (long)(now_ms - s_t_hold), (long)a);
+                s_bow_was_up = false;
+                s_u_level = 0;
+                s_u_fixed = false;
+                s_bow_ref_done = false;
+                s_t_bow_settle = 0;
+                ESP_LOGI(TAG, "nocked: held %ld ms at %ld", (long)(now_ms - s_t_hold), (long)delta);
+                s_rest = delta;   /* 以搭箭读数作为后续相对量的零点 */
                 s_t_hold = 0;
                 ev |= SHOT_EV_NOCK;
             }
         } else {
-            if (s_t_hold) ESP_LOGI(TAG, "left band: %ld (reset hold)", (long)a);
+            if (s_t_hold) ESP_LOGI(TAG, "left band: %ld", (long)delta);
             s_t_hold = 0;
-            if ((float)a < span * NOCK_LOST_PCT) {
+            if (s_state == SHOT_OPENED && delta < NOCK_REST_ABS) {
                 s_state = SHOT_IDLE;
-                ESP_LOGI(TAG, "nock aborted, a=%ld", (long)a);
+                ESP_LOGI(TAG, "back to idle, delta=%ld", (long)delta);
             }
         }
         break;
@@ -145,21 +212,58 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 s_rise_cnt = 0;
                 s_plateau += (a - s_plateau) / 16;   /* 慢跟随，抗温漂 */
             }
-            /* 弓已经立起来（倾角 ≤15°）时 3 个样本就认；没立起来则要求 8 个样本，
-               这样即使某次举弓角度偏大也不会完全不触发 */
-            int need = s_bow_up ? RISE_SAMPLES : (RISE_SAMPLES + 5);
-            if (s_rise_cnt >= need) {
+            /* 硬门控：弓没立起来（倾角 > TILT_UP_DEG）时绝不算开始拉弓 */
+            if (s_rise_cnt >= RISE_SAMPLES && s_bow_up) {
                 s_state = SHOT_FILL;
                 s_t_contact = now_ms;
+                s_a_last = a;
                 s_s0 = s_plateau;
                 s_peak = (a > s_s0) ? a : s_s0;
                 s_progress = 0;
                 s_marks = 0;
+                s_pct_max = 0;
+                s_relax_done = false;
                 ev |= SHOT_EV_CONTACT;
                 ESP_LOGI(TAG, "contact: base %ld -> %ld", (long)s_s0, (long)a);
             }
+            /* 举弓稳定 0.5 s 后重取基线：扣掉姿态改变带来的整体偏移 */
+            if (s_bow_up) {
+                if (!s_bow_ref_done) {
+                    if (s_t_bow_settle == 0) {
+                        s_t_bow_settle = now_ms;
+                    } else if (now_ms - s_t_bow_settle > 500 &&
+                               iabs32(delta - s_rest) < span / 20) {
+                        s_rest = delta;
+                        s_bow_ref_done = true;
+                        s_u_level = 0;
+                        s_u_fixed = false;
+                        ESP_LOGI(TAG, "re-zero after bow up: %ld", (long)delta);
+                    }
+                }
+            } else {
+                s_t_bow_settle = 0;
+                s_bow_ref_done = false;
+            }
+
+            /* 离开搭箭平台、开始靠近箭杆前端 u：a 开始变负 → 启动滑音 */
+            if (a < 0 && !s_u_fixed) {
+                if (a < s_u_level) s_u_level = a;         /* 记住最低点（u） */
+                if (s_bow_up && a < -(span / 50)) ev |= SHOT_EV_GLIDE;
+            }
+            /* 进入箭头（读数开始明显上升）后，u 就定住不再变 */
+            if (a > (span / 100)) s_u_fixed = true;
+
+            /* 响片回弹 = now 掉到 100 万以下：即使没进 FILL、进度没到 90%，也报滴滴并结束这一箭 */
+            if (s_bow_was_up && delta < NOCK_REBOUND_LEVEL) {
+                s_state = SHOT_DONE;
+                s_t_state = now_ms;
+                s_progress = 100;
+                ev |= SHOT_EV_DONE;
+                ESP_LOGI(TAG, "released from NOCKED (delta=%ld), shot ends", (long)delta);
+                break;
+            }
             /* 又掉下去了：说明箭被拿走了 */
-            if (now_ms - s_t_state > 1500 && (float)a < span * 0.20f) {
+            if (now_ms - s_t_state > 1500 && delta < NOCK_REST_ABS) {
                 s_state = SHOT_IDLE;
                 ESP_LOGI(TAG, "arrow removed, idle");
             }
@@ -167,22 +271,24 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         break;
 
     case SHOT_FILL: {
+        /* 弓放下了：冻结进度（不涨、不发档位事件），等再立起来 */
+        if (!s_bow_up) {
+            s_prev = a;
+            s_rest += (delta - s_rest) / 64;
+            break;
+        }
         if (a > s_peak) s_peak = a;
+        bool s_seen_rebound = (delta < NOCK_REBOUND_LEVEL);   /* now 掉到 100 万以下 */
 
         int32_t drop_thr = (int32_t)(span * DROP_SPAN_PCT);
         int32_t drop_peak = (int32_t)(s_peak * DROP_PEAK_PCT);
         if (drop_peak > drop_thr) drop_thr = drop_peak;
-        if (s_have_prev && (s_prev - a) > drop_thr) {
+        if (s_seen_rebound || (s_have_prev && (s_prev - a) > drop_thr)) {
             s_progress = 100;
             s_state = SHOT_DONE;
             s_t_state = now_ms;
             ev |= SHOT_EV_DONE;
-            /* 用这一箭实测的「撒放前读数/峰值」修正标定比例，越打越准 */
-            if (s_peak > 0) {
-                int32_t obs = (int32_t)((int64_t)s_prev * 1000 / s_peak);
-                cal_update_release_ratio(obs);
-            }
-            cal_update_span(s_shot_max);
+            /* 只用标定数据，不在 Start 页做任何在线修正 */
             ESP_LOGI(TAG, "release: %ld -> %ld", (long)s_prev, (long)a);
             break;
         }
@@ -191,23 +297,34 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
            路径长度按读数变化量算：
              上升段 = 峰值 - 起点，回落段 = 峰值 - e
            e 由标定得到的「撒放前读数/峰值」比例估（默认 0.74 × 峰值） */
-        int32_t e_level = (int32_t)((int64_t)s_peak * s_rel_milli / 1000);
-        int32_t rise_span = s_peak - s_s0;
+        /* 进度：0% = 箭杆前端 u（进入箭头前的最低点），100% = 箭尖（delta≈0 → a = -rest）
+           路径 = u→y（上升段） + y→v（下降段） */
+        int32_t e_level = -(int32_t)s_rest;      /* v：箭尖 */
+        int32_t u_lv = s_u_level;                /* u：0% 基准 */
+        s_e_level = e_level;
+        int32_t rise_span = s_peak - u_lv;
         int32_t fall_span = s_peak - e_level;
         int32_t total = rise_span + fall_span;
         int p = 0;
         if (total > 0) {
             int64_t traveled;
             if (a >= s_peak) {
-                traveled = (int64_t)(a - s_s0);              /* 还在上升段 */
+                traveled = (int64_t)(a - u_lv);                 /* 还在 u→y 上升段 */
             } else {
-                traveled = (int64_t)rise_span + (s_peak - a); /* 已进入回落段 */
+                traveled = (int64_t)rise_span + (s_peak - a);   /* 已进入 y→v 下降段 */
             }
             p = (int)(traveled * 100 / total);
         }
         if (p < 0) p = 0;
         if (p > 99) p = 99;                /* 100% 只由跌落事件给 */
-        if (p > s_progress) s_progress = p;
+        /* 死区：读数累计变化超过 1.5% 量程才更新进度（挡缓慢漂移）；
+           进度可以是双向的——靠位后回缩时音调要跟着降下来 */
+        int32_t dead = (int32_t)((float)span * 0.015f);
+        if (s_a_last == 0 || iabs32(a - s_a_last) > dead) {
+            s_a_last = a;
+            s_progress = p;
+            if (p > s_pct_max) s_pct_max = p;
+        }
 
         /* 语音档位：只发最高的那一档 */
         int mark = 0;
@@ -228,11 +345,6 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
             else if (mark == 95) ev |= SHOT_EV_95;
         }
 
-        if (now_ms - s_t_contact > FILL_TIMEOUT_MS) {
-            s_state = SHOT_IDLE;
-            s_progress = 0;
-            ESP_LOGW(TAG, "fill timeout");
-        }
         break;
     }
 
@@ -255,3 +367,11 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
     s_have_prev = true;
     return ev;
 }
+
+
+/* ---------------- 给记录用的只读访问 ---------------- */
+int32_t shot_nock_level(void) { return s_rest; }
+int32_t shot_peak(void) { return s_peak; }
+int32_t shot_e_level(void) { return s_e_level; }
+int     shot_progress_max(void) { return s_pct_max; }
+int64_t shot_contact_ms(void) { return s_t_contact; }

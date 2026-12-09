@@ -55,6 +55,9 @@ static int32_t s_buf[CAL_SHOTS][CAL_MAX_SAMPLES];
 static uint16_t s_dt[CAL_SHOTS][CAL_MAX_SAMPLES];
 static int     s_shot_n[CAL_SHOTS];
 static int32_t s_shot_span[CAL_SHOTS];
+static int32_t s_shot_base[CAL_SHOTS];   /* 每箭的搭箭电平（绝对 delta） */
+static float   s_arrow_k = 0;
+static int32_t s_arrow_b = 0;
 static int32_t s_shot_rel[CAL_SHOTS];   /* 每箭 e/peak 千分比 */
 static int32_t s_shot_noise[CAL_SHOTS];
 static int     s_shot_idx;
@@ -324,6 +327,12 @@ void cal_init(void)
     s_shot_idx = 0;
 }
 
+void cal_begin_confirm(void)
+{
+    s_cal.state = CAL_CONFIRM;
+    ESP_LOGI(TAG, "confirm: recalibrate?");
+}
+
 void cal_start_session(void)
 {
     s_cal.state = CAL_PROMPT;
@@ -374,6 +383,7 @@ static void stop_recording(void)
                 if (s_buf[s_shot_idx][i] > hi) hi = s_buf[s_shot_idx][i];
             }
         }
+        s_shot_base[s_shot_idx] = base;
         s_shot_span[s_shot_idx] = peak;
         s_shot_noise[s_shot_idx] = (hi > lo) ? (hi - lo) : 0;
 
@@ -434,17 +444,66 @@ void cal_finish(void)
     }
     s_record_shots = nsh;
 
+    /* 逐箭日志：搭箭电平 p、峰值 y（相对 p）、推断的 k */
+    for (int i = 0; i < nsh; i++) {
+        ESP_LOGI(TAG, "shot %d: p=%ld y=%ld (+%ld) k=%.0f counts/mm",
+                 i + 1, (long)s_shot_base[i], (long)(s_shot_base[i] + s_shot_span[i]),
+                 (long)s_shot_span[i], (double)s_shot_span[i] / 0.7);
+    }
+
+    /* 离群剔除：峰值 < 中位数 60% 的箭（几乎没压到箭头/中途放弃）不参与统计 */
     int32_t sp[CAL_SHOTS], ns[CAL_SHOTS], rl[CAL_SHOTS];
     memcpy(sp, s_shot_span, sizeof(sp));
     memcpy(ns, s_shot_noise, sizeof(ns));
     memcpy(rl, s_shot_rel, sizeof(rl));
     sort_n(sp, nsh);
-    sort_n(ns, nsh);
-    sort_n(rl, nsh);
-    s_cal.span = sp[nsh / 2];
-    s_cal.noise = ns[nsh / 2];
-    int32_t rel = s_cal.rel_milli > 0 ? s_cal.rel_milli : 740;
+    int32_t med = sp[nsh / 2];
+    int kept = 0;
     for (int i = 0; i < nsh; i++) {
+        if (s_shot_span[i] >= (int32_t)((float)med * 0.6f)) {
+            sp[kept] = s_shot_span[i];
+            ns[kept] = s_shot_noise[i];
+            rl[kept] = s_shot_rel[i];
+            kept++;
+        } else {
+            ESP_LOGW(TAG, "shot %d dropped as outlier (span %ld < 60%% of %ld)",
+                     i + 1, (long)s_shot_span[i], (long)med);
+        }
+    }
+    if (kept < 2) {           /* 剔除后不够，就不过滤 */
+        ESP_LOGW(TAG, "only %d kept, fall back to all", kept);
+        kept = nsh;
+        memcpy(sp, s_shot_span, sizeof(sp));
+        memcpy(ns, s_shot_noise, sizeof(ns));
+        memcpy(rl, s_shot_rel, sizeof(rl));
+    }
+    sort_n(sp, kept);
+    sort_n(ns, kept);
+    sort_n(rl, kept);
+    s_cal.span = sp[kept / 2];
+    s_cal.noise = ns[kept / 2];
+
+    /* 箭支模型：k = 峰值 / (5.8-5.1) mm = 峰值/0.7；b = p - 5.1k（箭尖读数） */
+    {
+        int32_t ksum = 0;
+        int32_t bsum = 0;
+        int cnt = 0;
+        for (int i = 0; i < nsh; i++) {
+            if (s_shot_span[i] < (int32_t)((float)s_cal.span * 0.6f)) continue;
+            float k = (float)s_shot_span[i] / 0.7f;
+            ksum += (int32_t)k;
+            bsum += s_shot_base[i] - (int32_t)(5.1f * k);
+            cnt++;
+        }
+        if (cnt > 0) {
+            s_arrow_k = (float)ksum / (float)cnt;
+            s_arrow_b = bsum / cnt;
+            ESP_LOGI(TAG, "arrow model: k=%.0f counts/mm, b=%ld (tip level)",
+                     (double)s_arrow_k, (long)s_arrow_b);
+        }
+    }
+    int32_t rel = s_cal.rel_milli > 0 ? s_cal.rel_milli : 740;
+    for (int i = 0; i < kept; i++) {
         if (rl[i] > 300 && rl[i] < 980) { rel = rl[i]; break; }
     }
     s_cal.rel_milli = rel;
@@ -467,6 +526,9 @@ void cal_k1(void)
 {
     int64_t now = esp_timer_get_time();
     switch (s_cal.state) {
+    case CAL_CONFIRM:
+        cal_start_session();
+        return;
     case CAL_PROMPT:
     case CAL_SHOT_DONE:
         if (s_cal.state == CAL_SHOT_DONE) {
@@ -600,3 +662,7 @@ void cal_update_release_ratio(int32_t observed_milli)
     ESP_LOGI(TAG, "release ratio: %ld -> %ld (observed %ld)", (long)cur, (long)next,
              (long)observed_milli);
 }
+
+
+float cal_arrow_k(void) { return s_arrow_k; }
+int32_t cal_arrow_b(void) { return s_arrow_b; }

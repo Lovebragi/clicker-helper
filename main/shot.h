@@ -30,6 +30,8 @@ typedef enum {
 #define SHOT_EV_90       (1u << 6)
 #define SHOT_EV_95       (1u << 7)
 #define SHOT_EV_DONE     (1u << 8)
+#define SHOT_EV_RELAX    (1u << 9)
+#define SHOT_EV_GLIDE    (1u << 10)  /* 滑音起点：离开搭箭平台、开始靠近 u */   /* 拉弓超过 10 秒还没撒放 → 提示放松 */
 
 #define SHOT_RELEASE_RATIO 0.72f   /* 撒放时读数约为峰值的 72%（实测 69~80%） */
 
@@ -39,3 +41,10 @@ int          shot_progress(void);      /* 0~100 */
 bool         shot_active(void);        /* 正在填 / 已完成 */
 uint32_t     shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg);
 bool         shot_bow_up(void);   /* 弓是否已经立起来（倾角 ≤ TILT_UP_DEG） */
+
+/* 记录用只读访问 */
+int32_t shot_nock_level(void);
+int32_t shot_peak(void);
+int32_t shot_e_level(void);
+int     shot_progress_max(void);
+int64_t shot_contact_ms(void);

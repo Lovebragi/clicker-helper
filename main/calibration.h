@@ -30,7 +30,8 @@
 #define CAL_IMU_RATE     100
 
 typedef enum {
-    CAL_PROMPT = 0,
+    CAL_CONFIRM = 0,   /* 进入标定前的确认页 */
+    CAL_PROMPT,
     CAL_REC,
     CAL_SHOT_DONE,
     CAL_ALL_DONE,
@@ -55,6 +56,9 @@ typedef struct {
 
 void        cal_init(void);
 void        cal_start_session(void);
+void        cal_begin_confirm(void);   /* 进入标定：先问“是否重新校准” */
+float       cal_arrow_k(void);         /* 箭支模型斜率 counts/mm */
+int32_t     cal_arrow_b(void);         /* 箭尖(直径0)对应的 delta */
 void        cal_k1(void);
 void        cal_finish(void);      /* 提前结束标定（≥2 箭才保存） */
 int         cal_shots_done(void);

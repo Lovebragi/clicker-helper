@@ -45,6 +45,7 @@
 #include "power.h"
 #include "screen.h"
 #include "shot.h"
+#include "shotlog.h"
 
 static const char *TAG = "app";
 
@@ -70,8 +71,11 @@ static int64_t s_last_prompt_ms;
 static int64_t s_last_active;      /* 最后一次“有动作”的时刻 */
 static bool    s_screen_off;       /* 当前是否熄屏省电 */
 static int32_t s_prev_delta;
+static int32_t s_zero_track;   /* 静息基准（跟踪 raw 最小值） */
 static int s_idle_cnt;
-static volatile float s_imu_tilt;   /* 设备 X 轴与重力夹角（度） */
+static volatile float s_imu_tilt;
+static bool s_beep_fired;   /* 这一箭是否已经响过滴滴 */
+static bool s_paused;       /* Start 页暂停中 */   /* 设备 X 轴与重力夹角（度） */
 static int32_t s_scale = HX_SCALE_DEFAULT;
 
 #if DEMO_AUTO_NAV
@@ -196,7 +200,8 @@ void app_main(void)
     }
     if (nerr != ESP_OK) ESP_LOGW(TAG, "NVS init failed: %s", esp_err_to_name(nerr));
 
-    cal_init();   /* 读上次保存的标定值 */
+    cal_init();
+    shotlog_init();   /* 读上次保存的标定值 */
 
     /* I2C：只有 PMIC 在这条总线上（G47/G48） */
     i2c_master_bus_config_t bus_cfg = {
@@ -379,8 +384,8 @@ void app_main(void)
                 else s_screen = SCR_SETUP;
                 ESP_LOGI(TAG, "enter %s", s_screen == SCR_START ? "start" :
                                         (s_screen == SCR_CALIB ? "calib" : "setup"));
-                if (s_screen == SCR_CALIB) cal_start_session();
-                if (s_screen == SCR_START) { shot_reset(); audio_stop(); }
+                if (s_screen == SCR_CALIB) cal_begin_confirm();
+                if (s_screen == SCR_START) { shot_reset(); audio_stop(); s_paused = false; }
                 if (s_screen == SCR_SETUP) s_setup_focus = 0;
                 dirty = true;
             } else if (s_screen == SCR_SETUP) {
@@ -403,6 +408,17 @@ void app_main(void)
             } else if (s_screen == SCR_CALIB) {
                 cal_k1();
                 dirty = true;
+            } else if (s_screen == SCR_START) {
+                s_paused = !s_paused;
+                if (s_paused) {
+                    audio_stop();
+                    shot_reset();
+                    ESP_LOGI(TAG, "paused");
+                } else {
+                    shot_reset();
+                    ESP_LOGI(TAG, "resumed");
+                }
+                dirty = true;
             }
         }
 
@@ -411,6 +427,8 @@ void app_main(void)
                 /* 菜单长按 KEY1：把 flash 里的三次曲线打到串口，方便 PC 端随时重新读 */
                 ESP_LOGI(TAG, "manual dump of calibration curves");
                 cal_dump_bin();
+                ESP_LOGI(TAG, "dumping %lu shot records", (unsigned long)shotlog_count());
+                shotlog_dump();
                 dirty = true;
             }
         }
@@ -420,6 +438,13 @@ void app_main(void)
                 s_focus = (s_focus + 1) % 3;
                 ESP_LOGI(TAG, "focus %d", s_focus);
                 dirty = true;
+            } else if (s_screen == SCR_CALIB) {
+                /* 确认页按 K2 = 取消，回菜单 */
+                if (cal_get()->state == CAL_CONFIRM) {
+                    s_screen = SCR_MENU;
+                    dirty = true;
+                    ESP_LOGI(TAG, "calibration cancelled");
+                }
             } else if (s_screen == SCR_SETUP) {
                 s_setup_focus = (s_setup_focus + 1) % 3;
                 ESP_LOGI(TAG, "setup focus %d", s_setup_focus);
@@ -441,32 +466,72 @@ void app_main(void)
             s_view.raw = raw;
             sps_count++;
             if (!hx_ok) {
-                retare_sum += raw;
+                /* 取前 12 个样本里的最小值当静息基准（比平均更抗“搭着箭开机”） */
+                if (retare_n == 0 || raw < retare_sum) retare_sum = raw;
                 if (++retare_n >= 12) {
-                    s_view.zero = (int32_t)(retare_sum / retare_n);
+                    s_view.zero = (int32_t)retare_sum;
+                    s_zero_track = (int32_t)retare_sum;
                     hx_ok = true;
                     s_view.ok = true;
                     retare_n = 0;
                     retare_sum = 0;
-                    ESP_LOGI(TAG, "HX711 up, auto tare=%ld", (long)s_view.zero);
+                    ESP_LOGI(TAG, "HX711 up, rest baseline=%ld", (long)s_view.zero);
                     dirty = true;
                 }
             } else {
-                s_view.delta = raw - s_view.zero;
+                /* 静息基准跟住 raw 的最小值，并极缓慢上浮以补偿温漂/机械漂移 */
+                if (raw < s_zero_track) {
+                    s_zero_track = raw;
+                } else {
+                    s_zero_track += (raw - s_zero_track) / 2048;
+                }
+                s_view.zero = s_zero_track;
+                s_view.delta = raw - s_zero_track;
+                {
+                    static int64_t t_dbg;
+                    if (now - t_dbg > 500000) {
+                        t_dbg = now;
+                        ESP_LOGI("hx", "raw=%ld zero=%ld delta=%ld",
+                                 (long)raw, (long)s_view.zero, (long)s_view.delta);
+                    }
+                }
                 if (s_view.delta > s_view.peak) s_view.peak = s_view.delta;
                 if (-s_view.delta > s_view.peak) s_view.peak = -s_view.delta;
-                cal_feed(s_view.delta, now / 1000);
+                if (!s_paused) cal_feed(s_view.delta, now / 1000);
 
-                if (s_screen == SCR_START) {
+                if (s_screen == SCR_START && !s_paused) {
                     uint32_t sev = shot_feed(s_view.delta, now / 1000, cal_span(), (int)s_imu_tilt);
                     if (sev & SHOT_EV_NOCK)    audio_play(CLIP_ID_NOCK);
                     /* 百分比改成连续滑音：音高跟着进度走，越接近 100% 越高 */
-                    if (sev & SHOT_EV_CONTACT) audio_tone_begin();
-                    if (shot_state() == SHOT_FILL) audio_tone_progress(shot_progress());
+                    if ((sev & (SHOT_EV_GLIDE | SHOT_EV_CONTACT)) && shot_bow_up()) audio_tone_begin();
+                    if (shot_state() == SHOT_FILL && shot_bow_up()) audio_tone_progress(shot_progress());
+                    if (sev & SHOT_EV_RELAX) audio_play(CLIP_ID_RELAX);
+
+                    /* 一次举弓只响一次：到 90%（或以上）触发；响片回弹也触发（若还没响过） */
+                    if (shot_state() == SHOT_IDLE) s_beep_fired = false;
+                    uint32_t beep_ev = sev & SHOT_EV_DONE;   /* 只在响片回弹时响滴滴 */
+                    if (beep_ev && !s_beep_fired) {
+                        s_beep_fired = true;
+                        audio_tone_end();
+                        audio_play_beep();
+                        ESP_LOGI(TAG, "beeps: ev=0x%x pct=%d", (unsigned)beep_ev, shot_progress());
+                    }
                     if (sev & SHOT_EV_DONE) {
                         audio_tone_end();
-                        audio_play_beep();              /* 撒放：合成的"滴滴" */
-                        ESP_LOGI(TAG, "shot finished 100%%");
+                        shot_rec_t r;
+                        memset(&r, 0, sizeof(r));
+                        r.seq    = shotlog_count() + 1;
+                        r.t_ms   = (uint32_t)(now / 1000);
+                        r.nock   = shot_nock_level();
+                        r.peak   = shot_peak();
+                        r.rel    = s_view.delta;
+                        r.e_level = shot_e_level();
+                        r.pct_rel = (int16_t)shot_progress();
+                        r.pct_max = (int16_t)shot_progress_max();
+                        r.dur_ms  = (uint16_t)(now / 1000 - shot_contact_ms());
+                        shotlog_append(&r);
+                        ESP_LOGI(TAG, "released at %d%% (max %d%%), shot logged #%lu",
+                                 shot_progress(), shot_progress_max(), (unsigned long)r.seq);
                     }
                     dirty = true;
                 }
@@ -528,7 +593,16 @@ void app_main(void)
             int pct = power_batt_percent(s_bat_mv);
             switch (s_screen) {
             case SCR_START:
-                if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up());
+                if (s_paused) {
+                    /* 暂停：只画一次 PAUSED 画面，之后完全冻结（读数也不刷新） */
+                    if (dirty) {
+                        screen_start(&s_view, pct, shot_progress(), (int)shot_state(),
+                                     (int)s_imu_tilt, shot_bow_up(), true);
+                        dirty = false;
+                    }
+                    break;
+                }
+                if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up(), s_paused);
                 break;
             case SCR_CALIB:
                 /* 记录中 10 Hz 刷新，其它状态按需 */

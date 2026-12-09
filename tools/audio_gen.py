@@ -17,6 +17,7 @@ CLIPS = [
     ("p90", "clip_p90"),
     ("clip12", "clip_final"),
     ("welcome", "clip_welcome"),
+    ("relax", "clip_relax"),
 ]
 
 
