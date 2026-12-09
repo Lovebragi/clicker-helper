@@ -48,7 +48,10 @@ static int codec_rd(uint8_t reg)
 
 static QueueHandle_t s_q;
 static bool s_ok;
-static volatile bool s_busy;   /* 正在播 */
+static volatile bool s_busy;        /* 兼容旧引用：任一路在播 */
+static volatile bool s_clip_busy;   /* play_samples（语音/滴滴）在播 */
+static SemaphoreHandle_t s_i2s_mtx;   /* 串行化 I2S 写入 */
+static volatile bool s_tone_busy;     /* 棘轮任务正在写 */
 static TaskHandle_t s_tone_task_h;
 static volatile bool s_abort;     /* 新提示音抢占正在播的 */
 static volatile int s_playing;
@@ -62,9 +65,11 @@ static int s_vol = 90;
 static bool write_pcm(const void *buf, size_t bytes)
 {
     if (!s_tx) return false;
+    if (s_i2s_mtx && xSemaphoreTake(s_i2s_mtx, pdMS_TO_TICKS(300)) != pdTRUE) return false;
     size_t written = 0;
     int64_t t0 = esp_timer_get_time();
-    esp_err_t e = i2s_channel_write(s_tx, buf, bytes, &written, pdMS_TO_TICKS(200));
+    esp_err_t e = i2s_channel_write(s_tx, buf, bytes, &written, pdMS_TO_TICKS(60));
+    if (s_i2s_mtx) xSemaphoreGive(s_i2s_mtx);
     int64_t dt_us = esp_timer_get_time() - t0;
     static int slow_logged;
     if (dt_us > 50000 && slow_logged < 5) {
@@ -122,11 +127,13 @@ static void tone_task(void *arg)
         if (!on) {
             click_left = 0;
             click_acc = 0.0f;
-            s_busy = false;
+            s_tone_busy = false;
+            s_busy = s_clip_busy;   /* 别踩到正在播的滴滴/语音 */
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         s_busy = true;
+        s_tone_busy = true;
 
         float pct = (float)s_tone_pct;
         if (pct < 0) pct = 0;
@@ -181,7 +188,20 @@ void audio_tone_progress(int pct) { s_tone_pct = pct; }
 
 void audio_set_glide(bool on) { s_glide_on = on; }
 bool audio_glide(void) { return s_glide_on; }
-void audio_tone_end(void) { if (s_tone_on) ESP_LOGI(TAG, "tone end"); s_tone_on = false; }
+void audio_tone_end(void)
+{
+    if (s_tone_on) ESP_LOGI(TAG, "tone end");
+    s_tone_on = false;
+    /* 顺序保证：先拿一次互斥量 —— 拿到即说明此刻没有任何写入在进行；
+       而 s_tone_on 已为 false，棘轮任务之后不会再写。
+       再轮询 s_tone_busy 兜底（任务可能还没跑到循环边界）。 */
+    if (s_i2s_mtx) {
+        if (xSemaphoreTake(s_i2s_mtx, pdMS_TO_TICKS(400)) == pdTRUE) {
+            xSemaphoreGive(s_i2s_mtx);
+        }
+    }
+    for (int i = 0; i < 60 && s_tone_busy; i++) vTaskDelay(pdMS_TO_TICKS(1));
+}
 
 
 /* ---------------- 合成的"滴滴"提示音（代替素材里的 1.2 s） ---------------- */
@@ -232,6 +252,7 @@ void audio_play_beep(void)
 static void play_samples(const int16_t *data, uint32_t n)
 {
     if (!s_ok || !data) return;
+    s_clip_busy = true;
     s_busy = true;
     ESP_LOGI(TAG, "play %u samples", (unsigned)n);
 
@@ -266,7 +287,8 @@ static void play_samples(const int16_t *data, uint32_t n)
     }
     /* 通道常开（auto_clear 输出静音） */
     ESP_LOGI(TAG, "play done");
-    s_busy = false;
+    s_clip_busy = false;
+    s_busy = s_tone_busy;      /* 棘轮可能还在跑 */
 }
 
 static void play_clip(int id)
@@ -306,7 +328,8 @@ void audio_test_tone(int ms)
     }
     /* 通道常开（auto_clear 输出静音） */
     ESP_LOGI(TAG, "play done");
-    s_busy = false;
+    s_clip_busy = false;
+    s_busy = s_tone_busy;      /* 棘轮可能还在跑 */
 }
 
 static void audio_task(void *arg)
@@ -338,6 +361,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
     chan_cfg.dma_frame_num = 512;
     /* 播完后 DMA 没有新数据时输出静音，而不是把最后一个缓冲反复重播（之前"卡住重复最后一段"就是它） */
     chan_cfg.auto_clear_after_cb = true;    /* 没数据时输出静音（实验：通道常开） */
+    if (!s_i2s_mtx) s_i2s_mtx = xSemaphoreCreateMutex();
     esp_err_t err = i2s_new_channel(&chan_cfg, &s_tx, NULL);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "i2s_new_channel: %s", esp_err_to_name(err));
@@ -440,7 +464,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
 }
 
 bool audio_ready(void) { return s_ok; }
-bool audio_busy(void) { return s_busy; }
+bool audio_busy(void) { return s_clip_busy || s_tone_busy; }
 
 void audio_play(int clip_id)
 {

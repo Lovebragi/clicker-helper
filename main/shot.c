@@ -22,11 +22,15 @@ static const char *TAG = "shot";
 #define NOCK_BAND_LO    1350000 /* 搭箭区间下沿（delta 绝对值） */
 #define NOCK_BAND_HI    1950000 /* 搭箭区间上沿（delta 绝对值） */
 #define NOCK_OPEN_ABS   2000000 /* 掰开响片的判据 */
-#define NOCK_HOLD_MS    1500    /* 在搭箭区间里连续保持这么久才算搭箭 */
+#define NOCK_HOLD_MS    400     /* 在搭箭区间里连续保持这么久才算搭箭 */
 #define NOCK_REST_ABS   500000  /* delta 低于这个值 = 回到静息 */
 #define NOCK_REBOUND_LEVEL 1000000 /* 读数掉到 100 万以下 = 响片回弹（搭箭/拉弓时都在 140 万以上） */
 #define NOCK_BAND_SLACK 120000  /* 区间容差：读数在动，留点余量 */
-#define RISE_PCT        0.040f  /* 接触：比平台高 4%（漂移约 0.1%，挡得住） */
+/* 实测：箭尖电平 / 搭箭平台 = 0.82~0.89（9 箭），取 0.86 */
+#define TIP_RATIO       0.860f
+#define NOCK_LEAVE_PCT  0.015f  /* 离开平台：比搭箭电平低 2% 量程 */
+#define NOCK_LEAVE_MS   200     /* 且要持续 100 ms，滤掉噪声尖峰 */
+#define RISE_PCT        0.030f  /* 接触：比平台高 4%（漂移约 0.1%，挡得住） */
 #define RISE_SAMPLES    4
 #define DROP_SPAN_PCT   0.15f   /* 撒放：单步跌幅下限（相对 span） */
 #define DROP_PEAK_PCT   0.10f   /* 撒放：单步跌幅下限（相对峰值） */
@@ -44,7 +48,11 @@ static int     s_marks;
 static int64_t s_t_state;
 static int64_t s_t_contact;
 static int32_t s_e_level;     /* 本箭推算的 e 电平 */
+static int64_t s_t_prev;      /* 上一样本时刻（算 dt 用） */
+static int32_t s_a_ema16;    /* 更慢的平滑（α=1/16），用于平台->u 判据 */
 static int32_t s_u_level;     /* 箭杆前端最低点 u（0% 基准） */
+static int64_t s_leave_t;     /* 开始离开平台的时刻 */
+static bool    s_leave_fired; /* 滑音起点事件已发 */
 static bool    s_u_fixed;     /* u 是否已经定住 */
 static bool    s_bow_ref_done;/* 举弓后是否已重取基线 */
 static bool    s_auto_fix_on = true;  /* Start 页自动修正开关 */
@@ -111,6 +119,12 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
     s_rel_milli = cal_release_ratio();
     if (span <= 0) span = 1000000;
 
+    /* 采样间隔：EMA 用时间常数，10/80 SPS 都适用 */
+    int64_t dt_ms = s_t_prev ? (now_ms - s_t_prev) : 10;
+    if (dt_ms < 1) dt_ms = 1;
+    if (dt_ms > 500) dt_ms = 500;      /* 断流保护 */
+    s_t_prev = now_ms;
+
     /* 静止基线：空闲时慢跟随，一旦开始记这一箭就冻结 */
     if (!s_rest_init) {
         s_rest = delta;
@@ -170,7 +184,7 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         }
 
         /* 用 delta 绝对值（带符号）+ 400ms 平滑判断 */
-        s_a_ema += (delta - s_a_ema) / 4;
+        s_a_ema += (int32_t)((float)(delta - s_a_ema) * ((float)dt_ms / (400.0f + (float)dt_ms)));
         if (now_ms - s_t_log > 500) {
             s_t_log = now_ms;
             ESP_LOGI(TAG, "delta=%ld ema=%ld state=%d", (long)delta, (long)s_a_ema, (int)s_state);
@@ -188,6 +202,10 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 s_bow_was_up = false;
                 s_u_level = 0;
                 s_u_fixed = false;
+                s_leave_t = 0;
+                s_leave_fired = false;
+                s_a_ema = a;
+                s_a_ema16 = a;
                 s_bow_ref_done = false;
                 s_t_bow_settle = 0;
                 ESP_LOGI(TAG, "nocked: held %ld ms at %ld", (long)(now_ms - s_t_hold), (long)delta);
@@ -251,9 +269,35 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
             }
 
             /* 离开搭箭平台、开始靠近箭杆前端 u：a 开始变负 → 启动滑音 */
-            if (a < 0 && !s_u_fixed) {
-                if (a < s_u_level) s_u_level = a;         /* 记住最低点（u） */
-                if (s_bow_up && a < -(span / 50)) ev |= SHOT_EV_GLIDE;
+            {
+                /* 慢平滑：噪声降到约 1/4，足够分辨 5% 量程的位移 */
+                s_a_ema16 += (int32_t)((float)(a - s_a_ema16) * ((float)dt_ms / (1600.0f + (float)dt_ms)));
+                int32_t leave_thr = -(int32_t)((float)span * NOCK_LEAVE_PCT);
+                bool below = (s_a_ema16 < leave_thr) && (a < leave_thr / 2);
+                if (below) {
+                    if (s_leave_t == 0) {
+                        s_leave_t = now_ms;
+                        ESP_LOGI(TAG, "leave candidate: ema16=%ld a=%ld thr=%ld",
+                                 (long)s_a_ema16, (long)a, (long)leave_thr);
+                    } else if (!s_leave_fired && now_ms - s_leave_t >= NOCK_LEAVE_MS) {
+                        s_leave_fired = true;
+                        if (s_bow_up) ev |= SHOT_EV_GLIDE;
+                        ESP_LOGI(TAG, "left platform: ema16=%ld a=%ld thr=%ld (nock %ld)",
+                                 (long)s_a_ema16, (long)a, (long)leave_thr, (long)s_rest);
+                    }
+                } else {
+                    s_leave_t = 0;
+                }
+                if (a < 0 && !s_u_fixed && a < s_u_level) s_u_level = a;   /* 记住 u */
+            }
+
+            /* 兜底：如果已经明显进入箭头（读数上升）但滑音还没启动，就补发 */
+            if (!s_leave_fired && s_bow_up &&
+                (float)a > (float)span * RISE_PCT) {
+                s_leave_fired = true;
+                s_leave_t = 0;
+                ev |= SHOT_EV_GLIDE;
+                ESP_LOGI(TAG, "glide fallback at a=%ld (missed platform->u)", (long)a);
             }
             /* 进入箭头（读数开始明显上升）后，u 就定住不再变 */
             if (a > (span / 100)) s_u_fixed = true;
@@ -295,12 +339,15 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
             ev |= SHOT_EV_DONE;
             /* 可选：每箭用实测结果微调标定模型 */
             if (s_learn_on) {
-                if (s_peak > 0) {
-                    int32_t obs = (int32_t)((int64_t)s_prev * 1000 / s_peak);
-                    cal_update_release_ratio(obs);
+                /* 箭尖电平 = 撒放前最后一个样本（s_prev 是 a 值，加回 rest 得 delta）
+                   比例 = 箭尖 / 平台 */
+                if (s_rest > 200000) {
+                    int32_t tip_delta = s_prev + s_rest;
+                    int32_t obs = (int32_t)((int64_t)tip_delta * 1000 / s_rest);
+                    if (obs > 600 && obs < 980) cal_update_release_ratio(obs);
                 }
                 cal_update_span(s_shot_max);
-                ESP_LOGI(TAG, "learn: span=%ld ratio=%ld", (long)cal_span(), (long)cal_release_ratio());
+                ESP_LOGI(TAG, "e_level=%ld (cal_b=%ld rest=%ld) span=%ld ratio=%ld", (long)s_e_level, (long)cal_arrow_b(), (long)s_rest, (long)cal_span(), (long)cal_release_ratio());
             }
             ESP_LOGI(TAG, "release: %ld -> %ld", (long)s_prev, (long)a);
             break;
@@ -312,24 +359,24 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
            e 由标定得到的「撒放前读数/峰值」比例估（默认 0.74 × 峰值） */
         /* 进度：0% = 箭杆前端 u（进入箭头前的最低点），100% = 箭尖（delta≈0 → a = -rest）
            路径 = u→y（上升段） + y→v（下降段） */
-        int32_t e_level = -(int32_t)s_rest;      /* v：箭尖 */
-        int32_t u_lv = s_u_level;                /* u：0% 基准 */
-        s_e_level = e_level;
-        int32_t rise_span = s_peak - u_lv;
-        int32_t fall_span = s_peak - e_level;
-        int32_t total = rise_span + fall_span;
+        /* v（箭尖）：优先用标定出来的箭尖电平 b（直径 0 处的 delta），
+           没有标定时退回旧假设 delta=0 */
+        /* 箭尖电平 = TIP_RATIO × 搭箭平台（比例关系，9 箭实测 0.82~0.89）
+           行程 = (1 - TIP_RATIO) × 平台，progress = (-a) / 行程 × 100 */
+        int32_t rest = s_rest;
+        if (rest < 200000) rest = 200000;          /* 防止基线异常导致除零 */
+        float tip_ratio = (float)cal_release_ratio() / 1000.0f;   /* 默认 0.86，标定/Learn 修正 */
+        if (tip_ratio < 0.60f || tip_ratio > 0.98f) tip_ratio = TIP_RATIO;
+        int32_t tip_delta = (int32_t)((float)rest * tip_ratio);   /* 箭尖处的 delta */
+        int32_t tip_a     = tip_delta - rest;      /* 箭尖处的 a（负值） */
+        int32_t travel    = -tip_a;                /* 正行程 */
+        if (travel < 1000) travel = 1000;
+        s_e_level = tip_a;
+
         int p = 0;
-        if (total > 0) {
-            int64_t traveled;
-            if (a >= s_peak) {
-                traveled = (int64_t)(a - u_lv);                 /* 还在 u→y 上升段 */
-            } else {
-                traveled = (int64_t)rise_span + (s_peak - a);   /* 已进入 y→v 下降段 */
-            }
-            p = (int)(traveled * 100 / total);
-        }
+        if (a < 0) p = (int)(((int64_t)(-a) * 100) / travel);
         if (p < 0) p = 0;
-        if (p > 99) p = 99;                /* 100% 只由跌落事件给 */
+        if (p > 99) p = 99;                /* 100% 只由跌落事件给 */                /* 100% 只由跌落事件给 */
         /* 死区：读数累计变化超过 1.5% 量程才更新进度（挡缓慢漂移）；
            进度可以是双向的——靠位后回缩时音调要跟着降下来 */
         int32_t dead = (int32_t)((float)span * 0.015f);
@@ -386,5 +433,6 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
 int32_t shot_nock_level(void) { return s_rest; }
 int32_t shot_peak(void) { return s_peak; }
 int32_t shot_e_level(void) { return s_e_level; }
+int32_t shot_u_level(void) { return s_u_level; }
 int     shot_progress_max(void) { return s_pct_max; }
 int64_t shot_contact_ms(void) { return s_t_contact; }

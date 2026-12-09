@@ -17,7 +17,7 @@ typedef struct {
     uint32_t magic;
     uint32_t seq;
     shot_rec_t rec;          /* 32 字节 */
-    uint8_t  pad[24];        /* 补齐到 64 字节：正好 64 条/4KB 扇区 */
+    uint8_t  pad[4];        /* 补齐到 64 字节：正好 64 条/4KB 扇区 */
 } slot_t;
 
 void shotlog_init(void)

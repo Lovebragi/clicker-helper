@@ -48,5 +48,6 @@ bool         shot_bow_up(void);   /* 弓是否已经立起来（倾角 ≤ TILT_
 int32_t shot_nock_level(void);
 int32_t shot_peak(void);
 int32_t shot_e_level(void);
+int32_t shot_u_level(void);
 int     shot_progress_max(void);
 int64_t shot_contact_ms(void);

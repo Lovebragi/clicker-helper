@@ -46,6 +46,7 @@
 #include "screen.h"
 #include "shot.h"
 #include "shotlog.h"
+#include "trace.h"
 
 static const char *TAG = "app";
 
@@ -218,7 +219,8 @@ void app_main(void)
     if (nerr != ESP_OK) ESP_LOGW(TAG, "NVS init failed: %s", esp_err_to_name(nerr));
 
     cal_init();
-    shotlog_init();   /* 读上次保存的标定值 */
+    shotlog_init();
+    trace_init();   /* 读上次保存的标定值 */
 
     /* I2C：只有 PMIC 在这条总线上（G47/G48） */
     i2c_master_bus_config_t bus_cfg = {
@@ -509,18 +511,24 @@ void app_main(void)
             }
         }
 
-        /* ---- 功放管理：有声时开，静音 400 ms 后关（省电、也让红外接收不受干扰） ---- */
-        if (audio_busy()) {
-            s_spk_idle_t = 0;
-            if (!s_spk_on) { power_spk_enable(true); s_spk_on = true; }
-        } else if (s_spk_on) {
-            if (s_spk_idle_t == 0) {
-                s_spk_idle_t = now + 400000;
-            } else if (now > s_spk_idle_t) {
-                power_spk_enable(false);
-                s_spk_on = false;
+        /* ---- 功放管理 ----
+           AW8737 上电后要约 1 秒才稳定，所以射击页面（Start）让功放常开，
+           否则「已搭箭」语音会在冷态功放上播不出声。
+           其它页面静音 800 ms 后关掉：省电，也避免干扰红外接收。 */
+        {
+            bool want_spk = (s_screen == SCR_START && !s_paused) || audio_busy();
+            if (want_spk) {
                 s_spk_idle_t = 0;
-                ESP_LOGI(TAG, "spk amp off (idle)");
+                if (!s_spk_on) { power_spk_enable(true); s_spk_on = true; }
+            } else if (s_spk_on) {
+                if (s_spk_idle_t == 0) {
+                    s_spk_idle_t = now + 800000;
+                } else if (now > s_spk_idle_t) {
+                    power_spk_enable(false);
+                    s_spk_on = false;
+                    s_spk_idle_t = 0;
+                    ESP_LOGI(TAG, "spk amp off (idle)");
+                }
             }
         }
 
@@ -564,10 +572,13 @@ void app_main(void)
                 if (!s_paused) cal_feed(s_view.delta, now / 1000);
 
                 if (s_screen == SCR_START && !s_paused) {
+                    if (s_learn) trace_add(s_view.delta, now / 1000);
                     uint32_t sev = shot_feed(s_view.delta, now / 1000, cal_span(), (int)s_imu_tilt);
                     if (sev & SHOT_EV_NOCK)    audio_play(CLIP_ID_NOCK);
                     /* 百分比改成连续滑音：音高跟着进度走，越接近 100% 越高 */
                     if ((sev & (SHOT_EV_GLIDE | SHOT_EV_CONTACT)) && shot_bow_up()) audio_tone_begin();
+                    if (s_learn && (sev & SHOT_EV_CONTACT) && !trace_active())
+                        trace_begin(now / 1000, cal_span(), shot_nock_level());
                     if (shot_state() == SHOT_FILL && shot_bow_up()) audio_tone_progress(shot_progress());
                     if (sev & SHOT_EV_RELAX) audio_play(CLIP_ID_RELAX);
 
@@ -595,7 +606,15 @@ void app_main(void)
                         r.pct_rel = (int16_t)shot_progress();
                         r.pct_max = (int16_t)shot_progress_max();
                         r.dur_ms  = (uint16_t)(now / 1000 - shot_contact_ms());
+                        r.u_level = shot_u_level();
+                        r.rest    = shot_nock_level();
+                        r.span_used = cal_span();
+                        r.tip_level = shot_e_level();
+                        r.tilt    = (int16_t)s_imu_tilt;
+                        r.beeps   = s_beep_fired ? 1 : 0;
                         shotlog_append(&r);
+                        if (trace_active())
+                            trace_end(r.pct_max, s_beep_fired ? 1 : 0, (int)s_imu_tilt);
                         ESP_LOGI(TAG, "released at %d%% (max %d%%), shot logged #%lu",
                                  shot_progress(), shot_progress_max(), (unsigned long)r.seq);
                     }
@@ -613,6 +632,14 @@ void app_main(void)
         /* ---- 1 Hz 采样率 + 电池电压 ---- */
         if (now - fps_t0 >= 1000000) {
             s_view.sps = sps_count;
+            /* 每 10 秒打一次实测采样率，确认硬件是 10 还是 80 SPS */
+            {
+                static int64_t sps_log_t;
+                if (now - sps_log_t >= 10000000) {
+                    sps_log_t = now;
+                    ESP_LOGI(TAG, "hx711 sps=%lu", (unsigned long)sps_count);
+                }
+            }
             sps_count = 0;
             fps_t0 = now;
         }

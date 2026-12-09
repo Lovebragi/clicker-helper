@@ -139,15 +139,23 @@ static void load_nvs(void)
         nvs_get_u8(h, "saved", &saved);
         int32_t rel = 0;
         if (nvs_get_i32(h, "rel", &rel) != ESP_OK) rel = 0;
-        s_cal.rel_milli = (rel > 300 && rel < 980) ? rel : 740;
+        /* 箭尖/平台 的比例：本机 9 箭实测 0.82~0.89，默认 0.86 */
+        s_cal.rel_milli = (rel > 600 && rel < 980) ? rel : 860;
+        int32_t ak = 0, ab = 0;
+        if (nvs_get_i32(h, "ak", &ak) == ESP_OK && ak > 0) {
+            s_arrow_k = (float)ak / 1000.0f;
+        }
+        if (nvs_get_i32(h, "ab", &ab) == ESP_OK) {
+            s_arrow_b = ab;
+        }
         nvs_close(h);
     }
-    if (s_cal.rel_milli <= 0) s_cal.rel_milli = 740;
+    if (s_cal.rel_milli <= 0) s_cal.rel_milli = 860;
     s_cal.span = (saved && span > 0) ? span : 0;
     s_cal.noise = noise;
     s_cal.saved = (saved != 0 && span > 0);
     if (s_cal.saved) {
-        ESP_LOGI(TAG, "loaded calibration: span=%ld noise=%ld", (long)s_cal.span, (long)s_cal.noise);
+        ESP_LOGI(TAG, "loaded calibration: span=%ld noise=%ld k=%.1f b=%ld", (long)s_cal.span, (long)s_cal.noise, (double)s_arrow_k, (long)s_arrow_b);
     }
 }
 
@@ -159,9 +167,12 @@ static void save_nvs(void)
     nvs_set_i32(h, "noise", s_cal.noise);
     nvs_set_u8(h, "saved", 1);
     nvs_set_i32(h, "rel", s_cal.rel_milli);
+    /* 箭支模型：k 存成 milli（counts/mm ×1000），b 直接存 counts */
+    nvs_set_i32(h, "ak", (int32_t)(s_arrow_k * 1000.0f));
+    nvs_set_i32(h, "ab", s_arrow_b);
     nvs_commit(h);
     nvs_close(h);
-    ESP_LOGI(TAG, "saved span=%ld noise=%ld", (long)s_cal.span, (long)s_cal.noise);
+    ESP_LOGI(TAG, "saved span=%ld noise=%ld", (long)s_cal.span, (long)s_cal.noise, (double)s_arrow_k, (long)s_arrow_b);
 }
 
 static void set_flag(const char *key, uint8_t v)
@@ -502,7 +513,7 @@ void cal_finish(void)
                      (double)s_arrow_k, (long)s_arrow_b);
         }
     }
-    int32_t rel = s_cal.rel_milli > 0 ? s_cal.rel_milli : 740;
+    int32_t rel = s_cal.rel_milli > 0 ? s_cal.rel_milli : 860;
     for (int i = 0; i < kept; i++) {
         if (rl[i] > 300 && rl[i] < 980) { rel = rl[i]; break; }
     }
@@ -623,7 +634,7 @@ const cal_t *cal_get(void) { return &s_cal; }
 bool cal_has_span(void) { return s_cal.saved && s_cal.span > 0; }
 int32_t cal_span(void) { return s_cal.span; }
 int32_t cal_noise(void) { return s_cal.noise; }
-int32_t cal_release_ratio(void) { return s_cal.rel_milli > 0 ? s_cal.rel_milli : 740; }
+int32_t cal_release_ratio(void) { return (s_cal.rel_milli > 600 && s_cal.rel_milli < 980) ? s_cal.rel_milli : 860; }
 
 void cal_update_span(int32_t observed)
 {

@@ -18,6 +18,13 @@ typedef struct {
     int16_t  pct_max;    /* 这一箭达到过的最大进度 % */
     uint16_t dur_ms;     /* 从接触到撒放的时长 */
     uint16_t flags;      /* bit0: 到了 90%；bit1: 触发过放松提示 */
+    /* ---- 以下为详细字段（分析用）---- */
+    int32_t  u_level;    /* 离开平台后的最低点 u（0% 基准） */
+    int32_t  rest;       /* 本箭基线（搭箭电平） */
+    int32_t  span_used;  /* 本箭使用的量程 */
+    int16_t  tilt;       /* 撒放时的倾角（度） */
+    uint16_t beeps;      /* 本箭是否响了滴滴（0/1） */
+    int32_t  tip_level;  /* 100% 基准（箭尖电平） */
 } shot_rec_t;
 
 void shotlog_init(void);
