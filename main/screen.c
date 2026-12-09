@@ -77,8 +77,10 @@ void screen_menu(const hx_view_t *v, int focus, int batt_pct)
 
     char b[16];
     batt_text(b, sizeof(b), batt_pct);
-    header_bar("MAIN", b);
-    lcd_text_center(lcd_width() / 2, 20, 1, C_DIM, (int)C_BG, "StickS3 clicker");
+    header_bar("MAIN", FW_VERSION);           /* 顶部右侧显示版本号 */
+    char sub[56];
+    snprintf(sub, sizeof(sub), "StickS3 clicker  %s", b);
+    lcd_text_center(lcd_width() / 2, 20, 1, C_DIM, (int)C_BG, sub);
 
     menu_button(34, "Start", focus == 0);
     menu_button(92, "Calib", focus == 1);

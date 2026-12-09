@@ -114,3 +114,6 @@
 #define C_YELLOW RGB565(255, 205, 0)        /* 黄 */
 #define C_ORANGE RGB565(255, 145, 30)       /* 琥珀（负数读数） */
 #define C_DARK   RGB565(0, 0, 0)            /* 黄底上的黑字 */
+
+/* 固件版本（主菜单顶部显示） */
+#define FW_VERSION "v0.2.0"
