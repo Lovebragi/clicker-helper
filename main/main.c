@@ -79,7 +79,11 @@ static bool s_paused;       /* Start 页暂停中 */
 static bool s_auto_fix = true;   /* Start 页自动修正 */
 static bool s_glide = true;      /* 滑音开关 */
 static bool s_learn = false;     /* 每箭在线修正标定 */
-static bool s_color_test;        /* 颜色测试页 */   /* 设备 X 轴与重力夹角（度） */
+static bool s_color_test;        /* 颜色测试页 */
+static bool s_spk_on = true;     /* 功放当前是否打开 */
+static int  s_shot_cnt;           /* 本会话撒放次数 */
+static int  s_beep_cnt;           /* 本会话滴滴次数 */
+static int64_t s_spk_idle_t;     /* 播音结束的时刻（0=正在播/无）*/   /* 设备 X 轴与重力夹角（度） */
 static int32_t s_scale = HX_SCALE_DEFAULT;
 
 #if DEMO_AUTO_NAV
@@ -492,6 +496,34 @@ void app_main(void)
             }
         }
 
+
+        /* HX711 诊断：连续 2 秒没有采样就报 DAT 电平 */
+        {
+            static int64_t t_last_sample, t_diag;
+            static int32_t last_raw;
+            if (s_view.raw != last_raw) { last_raw = s_view.raw; t_last_sample = now; }
+            if (!hx_ok && now - t_diag > 2000000) {
+                t_diag = now;
+                ESP_LOGI(TAG, "hx711: no data, DAT=%d SCK=%d",
+                         gpio_get_level(PIN_HX_DT), gpio_get_level(PIN_HX_SCK));
+            }
+        }
+
+        /* ---- 功放管理：有声时开，静音 400 ms 后关（省电、也让红外接收不受干扰） ---- */
+        if (audio_busy()) {
+            s_spk_idle_t = 0;
+            if (!s_spk_on) { power_spk_enable(true); s_spk_on = true; }
+        } else if (s_spk_on) {
+            if (s_spk_idle_t == 0) {
+                s_spk_idle_t = now + 400000;
+            } else if (now > s_spk_idle_t) {
+                power_spk_enable(false);
+                s_spk_on = false;
+                s_spk_idle_t = 0;
+                ESP_LOGI(TAG, "spk amp off (idle)");
+            }
+        }
+
         /* ---- HX711（10 SPS，非阻塞）---- */
         int32_t raw;
         if (hx711_try_read(&raw)) {
@@ -544,11 +576,13 @@ void app_main(void)
                     uint32_t beep_ev = sev & SHOT_EV_DONE;   /* 只在响片回弹时响滴滴 */
                     if (beep_ev && !s_beep_fired) {
                         s_beep_fired = true;
+                        s_beep_cnt++;
                         audio_tone_end();
                         audio_play_beep();
                         ESP_LOGI(TAG, "beeps: ev=0x%x pct=%d", (unsigned)beep_ev, shot_progress());
                     }
                     if (sev & SHOT_EV_DONE) {
+                        s_shot_cnt++;
                         audio_tone_end();
                         shot_rec_t r;
                         memset(&r, 0, sizeof(r));
@@ -587,7 +621,18 @@ void app_main(void)
             int mv_bat = -1, mv_vin = -1, mv_5v = -1;
             if (bus) power_read_rails(&mv_bat, &mv_vin, &mv_5v);
             s_bat_mv = mv_bat;
-            power_set_usb_state(mv_vin > 4300);   /* >4.3V 认为插着 USB */
+            power_set_usb_state(mv_vin > 4300);
+
+            /* 充电诊断：每 60 秒一行（usb/vin 用来判断是否真的在充） */
+            {
+                static int64_t chg_t0;
+                if (now - chg_t0 >= 60000000) {
+                    chg_t0 = now;
+                    ESP_LOGI(TAG, "chg: bat=%d mV vin=%d mV 5v=%d mV usb=%d pct=%d",
+                             mv_bat, mv_vin, mv_5v, (int)power_usb_present(),
+                             power_batt_percent(mv_bat));
+                }
+            }   /* >4.3V 认为插着 USB */
             bat_t0 = now;
         }
 
@@ -629,12 +674,12 @@ void app_main(void)
                     /* 暂停：只画一次 PAUSED 画面，之后完全冻结（读数也不刷新） */
                     if (dirty) {
                         screen_start(&s_view, pct, shot_progress(), (int)shot_state(),
-                                     (int)s_imu_tilt, shot_bow_up(), true);
+                                     (int)s_imu_tilt, shot_bow_up(), true, s_shot_cnt, s_beep_cnt);
                         dirty = false;
                     }
                     break;
                 }
-                if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up(), s_paused);
+                if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up(), s_paused, s_shot_cnt, s_beep_cnt);
                 break;
             case SCR_CALIB:
                 /* 记录中 10 Hz 刷新，其它状态按需 */

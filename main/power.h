@@ -21,6 +21,7 @@ bool power_init(i2c_master_bus_handle_t bus);
 bool power_spk_enable(bool on);
 /* USB 是否插着（主循环 5 秒更新一次，别在音频任务里读 I2C） */
 void power_dump_info(void);   /* 打印 PMIC 身份 / 电源来源 / 唤醒源 */
+void power_set_5v_boost(bool on);
 void power_set_usb_state(bool on);
 bool power_usb_present(void);
 bool power_spk_level(bool on);

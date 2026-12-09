@@ -89,7 +89,9 @@ bool power_init(i2c_master_bus_handle_t bus)
     if (!pmic_open(bus)) return false;
 
     bool ok = true;
-    ok &= pmic_update(0x06, 0x09, 0x00);   /* bit3=5V输出(给HX711)、bit0=CHG_EN 允许充电 */
+    /* PWR_CFG(0x06)：bit3=EXT_5V 输出（Grove/Hat 5V + 红外供电，M5 默认也开），
+       bit0=CHG_EN 允许充电。输出模式下 USB 充电仍然正常（见 M5 文档）。 */
+    ok &= pmic_update(0x06, 0x09, 0x00);   /* set bit3(EXT_5V)+bit0(CHG_EN)，clear 0 */
     ok &= pmic_update(0x16, 0x00, 0xF0);   /* GPIO2/GPIO3 功能位=00 普通 GPIO（M5PM1 0x16） */
     ok &= pmic_update(0x10, 0x04, 0x00);   /* GPIO2 = 输出（L3B_EN） */
     ok &= pmic_update(0x13, 0x00, 0x04);   /* 推挽 */
@@ -129,7 +131,19 @@ bool power_spk_level(bool on)
 
 static bool s_usb_present = true;
 
-void power_set_usb_state(bool on) { s_usb_present = on; }
+void power_set_5v_boost(bool on)
+{
+    /* bit3: 1 = 5V 升压输出, 0 = 升压关闭（可接外部 5V 输入） */
+    if (s_dev) pmic_update(0x06, 0x08, on ? 0x08 : 0x00);
+    ESP_LOGI(TAG, "5V boost -> %s", on ? "ON" : "OFF");
+}
+
+void power_set_usb_state(bool on)
+{
+    if (on == s_usb_present) return;
+    s_usb_present = on;
+    ESP_LOGI(TAG, "USB %s", on ? "plugged" : "unplugged");
+}
 bool power_usb_present(void) { return s_usb_present; }
 
 bool power_spk_enable(bool on)

@@ -77,17 +77,18 @@ void screen_menu(const hx_view_t *v, int focus, int batt_pct)
 
     char b[16];
     batt_text(b, sizeof(b), batt_pct);
-    header_bar("MAIN", FW_VERSION);           /* 顶部右侧显示版本号 */
-    char sub[56];
-    snprintf(sub, sizeof(sub), "StickS3 clicker  %s", b);
-    lcd_text_center(lcd_width() / 2, 20, 1, C_DIM, (int)C_BG, sub);
+    header_bar("MAIN", b);                    /* 右：电量 */
+    /* 中间：版本号（状态栏内，与标题同一行） */
+    lcd_text_center(lcd_width() / 2, 5, 1, C_ACCENT, (int)C_CARD, FW_VERSION);
+    /* 135 px 宽、8 px/字符 → 最多 16 字符，这里用 15 字符刚好 */
+    lcd_text_center(lcd_width() / 2, 20, 1, C_DIM, (int)C_BG, "StickS3 clicker");
 
     menu_button(34, "Start", focus == 0);
     menu_button(92, "Calib", focus == 1);
     menu_button(150, "Setup", focus == 2);
 
     char line[40];
-    snprintf(line, sizeof(line), "HX711 %s  CAL %s", v->ok ? "ok" : "--",
+    snprintf(line, sizeof(line), "HX %s CAL %s", v->ok ? "ok" : "--",
              cal_has_span() ? "ok" : "--");
     lcd_text_center(lcd_width() / 2, 210, 1, v->ok ? C_GREEN : C_RED, (int)C_BG, line);
 
@@ -98,7 +99,7 @@ void screen_menu(const hx_view_t *v, int focus, int batt_pct)
 /* ---------------- Start（横屏，HX711 实时） ---------------- */
 
 void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
-                  int tilt_deg, bool bow_up, bool paused)
+                  int tilt_deg, bool bow_up, bool paused, int shots, int beeps)
 {
     /* 竖屏 + 180° 翻转：设备倒立绑在弓把上时文字正读，进度条沿设备长轴 */
     lcd_set_portrait_flip(true);
@@ -176,6 +177,10 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
     /* HX711 状态 */
     snprintf(buf, sizeof(buf), "HX %s", v->ok ? "ok" : "--");
     lcd_text(buf, tx, 190, 1, v->ok ? C_GREEN : C_RED, (int)C_BG);
+
+    /* 诊断计数：S=撒放次数 B=滴滴次数（不用插线就能判断） */
+    snprintf(buf, sizeof(buf), "S%3d B%3d", shots, beeps);
+    lcd_text(buf, tx, 208, 1, C_DIM, (int)C_BG);
 
     if (paused) {
         lcd_clear(C_BG);
