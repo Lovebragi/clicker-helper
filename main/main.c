@@ -47,6 +47,7 @@
 #include "shot.h"
 #include "shotlog.h"
 #include "trace.h"
+#include "ble.h"
 
 static const char *TAG = "app";
 
@@ -220,7 +221,8 @@ void app_main(void)
 
     cal_init();
     shotlog_init();
-    trace_init();   /* 读上次保存的标定值 */
+    trace_init();
+    ble_init();   /* BLE: 手机直读标定/曲线 */   /* 读上次保存的标定值 */
 
     /* I2C：只有 PMIC 在这条总线上（G47/G48） */
     i2c_master_bus_config_t bus_cfg = {

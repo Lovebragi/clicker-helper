@@ -1,0 +1,358 @@
+/*
+ * ble.c - BLE transfer of raw calibration / trace slots (see ble.h)
+ */
+#include "ble.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#if __has_include("nimble/nimble_port.h")
+#define HAVE_NIMBLE 1
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#else
+#define HAVE_NIMBLE 0
+#endif
+
+static const char *TAG = "ble";
+
+#define CAL_SLOT_SIZE   (200 * 1024)
+#define CAL_SLOTS       10
+#define CAL_REC_LEN     186496
+#define TRACE_SLOT_SIZE 8192
+#define TRACE_SLOTS     256
+#define TRACE_REC_LEN   8192
+
+#define FRAME_META     0x02
+#define FRAME_DATA     0x03
+#define FRAME_END      0x04
+#define FRAME_CALLIST  0x05
+#define FRAME_TRLIST   0x06
+
+static bool s_ready;
+static volatile uint16_t s_conn = 0xFFFF;
+static volatile uint16_t s_tx_handle;
+static volatile int s_mtu = 23;
+
+static QueueHandle_t s_cmd_q;
+static const esp_partition_t *s_cal_part;
+static const esp_partition_t *s_trc_part;
+static uint8_t s_io[4096];
+
+#if HAVE_NIMBLE
+
+/* ---------- notify helpers ---------- */
+
+static int s_tx_err_logged;
+
+static int send_frame(const uint8_t *buf, int len)
+{
+    if (s_conn == 0xFFFF) {
+        if (s_tx_err_logged++ < 3) ESP_LOGW(TAG, "notify skipped: no conn");
+        return -1;
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, (uint16_t)len);
+    if (!om) return -1;
+    int rc = ble_gatts_notify_custom(s_conn, s_tx_handle, om);
+    if (rc != 0 && s_tx_err_logged++ < 5) {
+        ESP_LOGW(TAG, "notify rc=%d (handle=%u conn=%u mtu=%d)",
+                 rc, (unsigned)s_tx_handle, (unsigned)s_conn, s_mtu);
+    }
+    return rc;
+}
+
+/* payload per notification = MTU - 3 (ATT) - 5 (frame header) */
+static int chunk_payload(void)
+{
+    int p = s_mtu - 3 - 5;
+    if (p > 235) p = 235;
+    if (p < 16) p = 16;
+    return p;
+}
+
+static void send_list_cal(void)
+{
+    uint8_t out[3 + CAL_SLOTS * 5];
+    int n = 0;
+    for (int i = 0; i < CAL_SLOTS; i++) {
+        uint32_t magic = 0, seq = 0;
+        if (!s_cal_part) break;
+        if (esp_partition_read(s_cal_part, (size_t)i * CAL_SLOT_SIZE, &magic, 4) != ESP_OK) break;
+        if (magic != 0x324C4143u) continue;                 /* "CAL2" */
+        esp_partition_read(s_cal_part, (size_t)i * CAL_SLOT_SIZE + 4, &seq, 4);
+        out[3 + n * 5 + 0] = (uint8_t)i;
+        memcpy(&out[3 + n * 5 + 1], &seq, 4);
+        n++;
+    }
+    out[0] = FRAME_CALLIST;
+    out[1] = (uint8_t)n;
+    out[2] = 0;
+    send_frame(out, 3 + n * 5);
+    ESP_LOGI(TAG, "callist %d", n);
+}
+
+static void send_list_trace(void)
+{
+    uint8_t out[3 + 32];
+    memset(out, 0, sizeof(out));
+    int cnt = 0;
+    for (int i = 0; i < TRACE_SLOTS; i++) {
+        uint32_t magic = 0;
+        if (!s_trc_part) break;
+        if (esp_partition_read(s_trc_part, (size_t)i * TRACE_SLOT_SIZE, &magic, 4) != ESP_OK) break;
+        if (magic != 0x31435254u) continue;                 /* "TRC1" */
+        out[3 + (i >> 3)] |= (uint8_t)(1u << (i & 7));
+        cnt++;
+    }
+    out[0] = FRAME_TRLIST;
+    out[1] = (uint8_t)(cnt & 0xFF);
+    out[2] = (uint8_t)(cnt >> 8);
+    send_frame(out, 3 + 32);
+    ESP_LOGI(TAG, "trlist %d", cnt);
+}
+
+static void stream_region(const esp_partition_t *part, int slot, int slot_size, int total, uint8_t kind)
+{
+    if (!part) return;
+    size_t base = (size_t)slot * (size_t)slot_size;
+
+    /* META */
+    uint8_t meta[6];
+    meta[0] = FRAME_META;
+    meta[1] = kind;
+    uint32_t t32 = (uint32_t)total;
+    memcpy(&meta[2], &t32, 4);
+    if (send_frame(meta, 6) != 0) { ESP_LOGW(TAG, "meta failed"); return; }
+
+    int pay = chunk_payload();
+    int off = 0;
+    while (off < total) {
+        int n = total - off;
+        if (n > (int)sizeof(s_io)) n = (int)sizeof(s_io);
+        if (esp_partition_read(part, base + off, s_io, (size_t)n) != ESP_OK) break;
+
+        int done = 0;
+        while (done < n) {
+            int take = n - done;
+            if (take > pay) take = pay;
+            uint8_t frame[5 + 235];
+            frame[0] = FRAME_DATA;
+            uint32_t o = (uint32_t)(off + done);
+            memcpy(&frame[1], &o, 4);
+            memcpy(&frame[5], s_io + done, (size_t)take);
+
+            int rc = send_frame(frame, 5 + take);
+            int guard = 0;
+            while (rc != 0 && guard++ < 60) {
+                vTaskDelay(pdMS_TO_TICKS(4));
+                rc = send_frame(frame, 5 + take);
+            }
+            if (rc != 0) { ESP_LOGW(TAG, "stream aborted at %d", off + done); return; }
+            done += take;
+        }
+        off += n;
+    }
+    uint8_t endb = FRAME_END;
+    send_frame(&endb, 1);
+    ESP_LOGI(TAG, "stream %s slot %d done (%d bytes)", kind == 1 ? "cal" : "trace", slot, total);
+}
+
+/* ---------- command worker ---------- */
+
+static void ble_worker(void *arg)
+{
+    (void)arg;
+    char cmd[24];
+    while (1) {
+        if (xQueueReceive(s_cmd_q, cmd, portMAX_DELAY) != pdTRUE) continue;
+        if (cmd[0] == 'L') send_list_cal();
+        else if (cmd[0] == 'T') send_list_trace();
+        else if (cmd[0] == 'c') {
+            int slot = atoi(&cmd[1]);
+            if (slot >= 0 && slot < CAL_SLOTS) stream_region(s_cal_part, slot, CAL_SLOT_SIZE, CAL_REC_LEN, 1);
+        } else if (cmd[0] == 't') {
+            int slot = atoi(&cmd[1]);
+            if (slot >= 0 && slot < TRACE_SLOTS) stream_region(s_trc_part, slot, TRACE_SLOT_SIZE, TRACE_REC_LEN, 2);
+        }
+    }
+}
+
+/* ---------- GATT ---------- */
+
+static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn; (void)attr; (void)arg;
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        char buf[24];
+        if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
+        if (os_mbuf_copydata(ctxt->om, 0, len, buf) == 0) {
+            buf[len] = 0;
+            xQueueSend(s_cmd_q, buf, 0);
+            ESP_LOGI(TAG, "cmd '%s'", buf);
+        }
+        return 0;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static const struct ble_gatt_svc_def gatt_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0xFFE0),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = BLE_UUID16_DECLARE(0xFFE1),
+                .access_cb = gatt_access,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0xFFE2),
+                .access_cb = gatt_access,
+                .flags = BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = (uint16_t *)&s_tx_handle,
+            },
+            { 0 },
+        },
+    },
+    { 0 },
+};
+
+static int gap_event(struct ble_gap_event *event, void *arg);
+
+static void advertise(void)
+{
+    struct ble_gap_adv_params advp;
+    struct ble_hs_adv_fields fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids16 = (ble_uuid16_t[]){ BLE_UUID16_INIT(0xFFE0) };
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 1;
+    const char *name = ble_svc_gap_device_name();
+    fields.name = (uint8_t *)name;
+    fields.name_len = (uint8_t)strlen(name);
+    fields.name_is_complete = 1;
+
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) { ESP_LOGE(TAG, "adv fields rc=%d", rc); return; }
+
+    memset(&advp, 0, sizeof(advp));
+    advp.conn_mode = BLE_GAP_CONN_MODE_UND;
+    advp.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    /* 第 5 个参数是 GAP 事件回调，传 NULL 就收不到 CONNECT 事件，
+       导致 s_conn 永远是 0xFFFF、所有 notify 被丢弃 */
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &advp, gap_event, NULL);
+    if (rc != 0) ESP_LOGE(TAG, "adv start rc=%d", rc);
+    else ESP_LOGI(TAG, "advertising as '%s'", name);
+}
+
+static void on_sync(void)
+{
+    ble_hs_util_ensure_addr(0);
+    advertise();
+}
+
+static void on_reset(int reason)
+{
+    ESP_LOGW(TAG, "host reset, reason=%d", reason);
+}
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            s_conn = event->connect.conn_handle;
+            ESP_LOGI(TAG, "connected");
+        } else {
+            advertise();
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        s_conn = 0xFFFF;
+        ESP_LOGI(TAG, "disconnected, re-advertising");
+        advertise();
+        break;
+    case BLE_GAP_EVENT_MTU:
+        s_mtu = event->mtu.value;
+        ESP_LOGI(TAG, "mtu=%d", s_mtu);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static void host_task(void *param)
+{
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+#endif /* HAVE_NIMBLE */
+
+bool ble_init(void)
+{
+#if HAVE_NIMBLE
+    s_cal_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "cal");
+    s_trc_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "trace");
+    s_cmd_q = xQueueCreate(4, 24);
+    if (!s_cmd_q) return false;
+
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) { ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(err)); return false; }
+
+    ble_hs_cfg.sync_cb = on_sync;
+    ble_hs_cfg.reset_cb = on_reset;
+
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    ble_svc_gap_device_name_set("ClickerS3");
+
+    int rc = ble_gatts_count_cfg(gatt_svcs);
+    rc |= ble_gatts_add_svcs(gatt_svcs);
+    if (rc != 0) { ESP_LOGE(TAG, "gatt add rc=%d", rc); return false; }
+    ESP_LOGI(TAG, "gatt ready, TX value handle=%u", (unsigned)s_tx_handle);
+
+    xTaskCreate(ble_worker, "ble_worker", 4096, NULL, 4, NULL);
+    nimble_port_freertos_init(host_task);
+
+    s_ready = true;
+    ESP_LOGI(TAG, "BLE started (service FFE0, RX FFE1, TX FFE2)");
+    return true;
+#else
+    ESP_LOGW(TAG, "BT not compiled in (CONFIG_BT_ENABLED=n) -> BLE disabled");
+    return false;
+#endif
+}
+
+bool ble_connected(void)
+{
+#if HAVE_NIMBLE
+    return s_conn != 0xFFFF;
+#else
+    return false;
+#endif
+}
+
+int ble_mtu(void)
+{
+#if HAVE_NIMBLE
+    return s_mtu;
+#else
+    return 0;
+#endif
+}
