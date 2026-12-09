@@ -26,5 +26,7 @@ void screen_menu(const hx_view_t *v, int focus, int batt_pct);
 void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
                   int tilt_deg, bool bow_up, bool paused);
 void screen_calib(const cal_t *c, int batt_pct);
+void screen_color_test(void);
 /* focus: 0=亮度 1=音量 */
-void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec, int batt_pct);
+void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
+                  bool auto_fix, bool glide, bool learn, int batt_pct);

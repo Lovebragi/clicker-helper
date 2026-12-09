@@ -47,6 +47,8 @@ static int32_t s_e_level;     /* 本箭推算的 e 电平 */
 static int32_t s_u_level;     /* 箭杆前端最低点 u（0% 基准） */
 static bool    s_u_fixed;     /* u 是否已经定住 */
 static bool    s_bow_ref_done;/* 举弓后是否已重取基线 */
+static bool    s_auto_fix_on = true;  /* Start 页自动修正开关 */
+static bool    s_learn_on = false;    /* 每箭在线修正标定 */
 static int64_t s_t_bow_settle;/* 弓立起来稳定的起始时刻 */
 static int     s_pct_max;     /* 本箭达到过的最大进度 */
 static int64_t s_t_hold;      /* 进入“压在箭杆上”的起始时刻 */
@@ -68,6 +70,9 @@ static bool    s_bow_was_up;   /* 这一箭是否举过弓（滴滴的前提） 
 static int64_t s_t_bow;        /* 举弓开始时刻 */
 
 static int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
+
+void shot_set_auto_fix(bool on) { s_auto_fix_on = on; }
+void shot_set_learn(bool on) { s_learn_on = on; }
 
 void shot_reset(void)
 {
@@ -227,7 +232,7 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 ESP_LOGI(TAG, "contact: base %ld -> %ld", (long)s_s0, (long)a);
             }
             /* 举弓稳定 0.5 s 后重取基线：扣掉姿态改变带来的整体偏移 */
-            if (s_bow_up) {
+            if (s_bow_up && s_auto_fix_on) {
                 if (!s_bow_ref_done) {
                     if (s_t_bow_settle == 0) {
                         s_t_bow_settle = now_ms;
@@ -288,7 +293,15 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
             s_state = SHOT_DONE;
             s_t_state = now_ms;
             ev |= SHOT_EV_DONE;
-            /* 只用标定数据，不在 Start 页做任何在线修正 */
+            /* 可选：每箭用实测结果微调标定模型 */
+            if (s_learn_on) {
+                if (s_peak > 0) {
+                    int32_t obs = (int32_t)((int64_t)s_prev * 1000 / s_peak);
+                    cal_update_release_ratio(obs);
+                }
+                cal_update_span(s_shot_max);
+                ESP_LOGI(TAG, "learn: span=%ld ratio=%ld", (long)cal_span(), (long)cal_release_ratio());
+            }
             ESP_LOGI(TAG, "release: %ld -> %ld", (long)s_prev, (long)a);
             break;
         }

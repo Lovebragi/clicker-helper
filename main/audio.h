@@ -32,6 +32,8 @@ bool audio_busy(void);
 void audio_play_beep(void);   /* 合成的"滴滴"提示音 */
 void audio_tone_begin(void);
 void audio_tone_progress(int pct);
+void audio_set_glide(bool on);   /* 只开关正弦滑音，棘轮不受影响 */
+bool audio_glide(void);
 void audio_tone_end(void);   /* 正在播放（此时不要刷屏） */
 void audio_play(int clip_id);         /* 非阻塞：入队播放 */
 void audio_stop(void);

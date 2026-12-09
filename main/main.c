@@ -75,7 +75,11 @@ static int32_t s_zero_track;   /* 静息基准（跟踪 raw 最小值） */
 static int s_idle_cnt;
 static volatile float s_imu_tilt;
 static bool s_beep_fired;   /* 这一箭是否已经响过滴滴 */
-static bool s_paused;       /* Start 页暂停中 */   /* 设备 X 轴与重力夹角（度） */
+static bool s_paused;       /* Start 页暂停中 */
+static bool s_auto_fix = true;   /* Start 页自动修正 */
+static bool s_glide = true;      /* 滑音开关 */
+static bool s_learn = false;     /* 每箭在线修正标定 */
+static bool s_color_test;        /* 颜色测试页 */   /* 设备 X 轴与重力夹角（度） */
 static int32_t s_scale = HX_SCALE_DEFAULT;
 
 #if DEMO_AUTO_NAV
@@ -106,16 +110,22 @@ static const struct {
 static void ui_load(void)
 {
     nvs_handle_t h;
-    uint8_t bl = 100, vol = 90, tmo = 15;
+    uint8_t bl = 100, vol = 90, tmo = 15, afix = 1, glide = 1, learn = 0;
     if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "bl", &bl);
         nvs_get_u8(h, "vol", &vol);
         nvs_get_u8(h, "tmo", &tmo);
+        nvs_get_u8(h, "afix", &afix);
+        nvs_get_u8(h, "glide", &glide);
+        nvs_get_u8(h, "learn", &learn);
         nvs_close(h);
     }
     s_bl_pct = (bl >= 20 && bl <= 100) ? bl : 100;
     s_vol_pct = (vol >= 20 && vol <= 100) ? vol : 90;
     s_off_sec = (tmo == 0 || tmo == 15 || tmo == 30 || tmo == 60) ? tmo : 15;
+    s_auto_fix = (afix != 0);
+    s_glide = (glide != 0);
+    s_learn = (learn != 0);
 }
 
 static void ui_save(void)
@@ -125,6 +135,9 @@ static void ui_save(void)
     nvs_set_u8(h, "bl", (uint8_t)s_bl_pct);
     nvs_set_u8(h, "vol", (uint8_t)s_vol_pct);
     nvs_set_u8(h, "tmo", (uint8_t)s_off_sec);
+    nvs_set_u8(h, "afix", s_auto_fix ? 1 : 0);
+    nvs_set_u8(h, "glide", s_glide ? 1 : 0);
+    nvs_set_u8(h, "learn", s_learn ? 1 : 0);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -293,6 +306,9 @@ void app_main(void)
     ESP_LOGI(TAG, "esp_pm: %s (80~240 MHz DFS)", esp_err_to_name(pm_err));
 
     ui_load();
+    shot_set_auto_fix(s_auto_fix);
+    shot_set_learn(s_learn);
+    audio_set_glide(s_glide);
     if (lcd_ok) lcd_set_backlight(s_bl_pct);   /* 应用保存的亮度 */
     bool audio_ok = audio_init(bus);
     if (!audio_ok) ESP_LOGW(TAG, "ES8311 init failed, no sound");
@@ -396,11 +412,20 @@ void app_main(void)
                 } else if (s_setup_focus == 1) {
                     s_vol_pct = next_pct(s_vol_pct);
                     audio_set_volume(s_vol_pct);
-                } else {
+                } else if (s_setup_focus == 2) {
                     /* 15 -> 30 -> 60 -> 关 -> 15 */
                     s_off_sec = (s_off_sec == 15) ? 30 : (s_off_sec == 30) ? 60 : (s_off_sec == 60) ? 0 : 15;
                     s_idle_cnt = 0;                 /* 改完重新计时 */
                     if (s_screen_off) { lcd_panel_on(true); lcd_set_backlight(s_bl_pct); s_screen_off = false; }
+                } else if (s_setup_focus == 3) {
+                    s_auto_fix = !s_auto_fix;
+                    shot_set_auto_fix(s_auto_fix);
+                } else if (s_setup_focus == 4) {
+                    s_glide = !s_glide;
+                    audio_set_glide(s_glide);     /* 只静音滑音层，棘轮继续 */
+                } else {
+                    s_learn = !s_learn;
+                    shot_set_learn(s_learn);
                 }
                 ui_save();
                 ESP_LOGI(TAG, "setup: brightness=%d%% volume=%d%%", s_bl_pct, s_vol_pct);
@@ -446,8 +471,15 @@ void app_main(void)
                     ESP_LOGI(TAG, "calibration cancelled");
                 }
             } else if (s_screen == SCR_SETUP) {
-                s_setup_focus = (s_setup_focus + 1) % 3;
+                s_setup_focus = (s_setup_focus + 1) % 6;
                 ESP_LOGI(TAG, "setup focus %d", s_setup_focus);
+                dirty = true;
+            }
+        }
+        if (ev & EV_K2_LONG) {
+            if (s_screen == SCR_MENU) {
+                s_color_test = !s_color_test;
+                ESP_LOGI(TAG, "color test %d", (int)s_color_test);
                 dirty = true;
             }
         }
@@ -614,12 +646,20 @@ void app_main(void)
                 break;
             case SCR_SETUP:
                 if (dirty || now - menu_t0 > 500000) {
-                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, pct);
+                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, s_auto_fix, s_glide, s_learn, pct);
                     dirty = false;
                     menu_t0 = now;
                 }
                 break;
             default:
+                if (s_color_test) {
+                    if (dirty) {
+                        screen_color_test();
+                        dirty = false;
+                        menu_t0 = now;
+                    }
+                    break;
+                }
                 if (dirty || now - menu_t0 > 500000) {
                     screen_menu(&s_view, s_focus, pct);
                     dirty = false;

@@ -102,14 +102,15 @@
 /* ---------------- 颜色（RGB565） ---------------- */
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | (((b) & 0xF8) >> 3)))
 
-#define C_BG     0x1082
-#define C_CARD   0x2104
-#define C_LINE   0x4208
-#define C_DIM    0x8410
-#define C_TEXT   0xFFFF
-#define C_ACCENT 0x07FF
-#define C_GREEN  0x07E0
-#define C_RED    0xF800
-#define C_YELLOW 0xFFE0
-#define C_ORANGE 0xFD20
-#define C_DARK   0x0841   /* 高亮按钮上的深色字 */
+/* ---- 箭靶配色：黑 / 白 / 靶心黄 / 靶环红 / 靶环蓝 ---- */
+#define C_BG     RGB565(8, 10, 14)          /* 近黑（靶外圈） */
+#define C_CARD   RGB565(20, 28, 40)         /* 深蓝黑（卡片） */
+#define C_LINE   RGB565(40, 56, 80)         /* 蓝黑描边 */
+#define C_DIM    RGB565(150, 165, 190)      /* 灰蓝（次要文字） */
+#define C_TEXT   RGB565(255, 255, 255)      /* 白 */
+#define C_ACCENT RGB565(255, 205, 0)        /* 靶心黄 */
+#define C_GREEN  RGB565(40, 110, 235)       /* 靶环蓝（原"绿"位，表示正常/OK） */
+#define C_RED    RGB565(225, 45, 45)        /* 靶环红 */
+#define C_YELLOW RGB565(255, 205, 0)        /* 黄 */
+#define C_ORANGE RGB565(255, 145, 30)       /* 琥珀（负数读数） */
+#define C_DARK   RGB565(0, 0, 0)            /* 黄底上的黑字 */

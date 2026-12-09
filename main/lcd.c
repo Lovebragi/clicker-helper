@@ -452,6 +452,9 @@ bool lcd_init(void)
     esp_lcd_panel_dev_config_t pcfg = {
         .reset_gpio_num = PIN_LCD_RST,
         .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        /* 帧缓冲是 uint16_t（小端），面板按大端收数据；
+           不声明的话红绿蓝三个通道会整体错位（红显示成蓝、黄显示成紫） */
+        .data_endian = LCD_RGB_DATA_ENDIAN_LITTLE,
         .bits_per_pixel = 16,
     };
     err = esp_lcd_new_panel_st7789(s_io, &pcfg, &s_panel);

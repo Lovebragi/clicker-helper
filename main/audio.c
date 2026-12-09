@@ -91,53 +91,69 @@ static uint32_t charge_samples(void)
     return (uint32_t)((sfx_charge_end - sfx_charge_start) / 2);
 }
 
+/* 棘轮咔哒（参数来自调试页导出：level6.4 rate10->2 f3500->6000 Q6 decay4.5ms） */
+#define RATCHET_LEVEL    6.4f
+#define RATCHET_RATE_HI  10.0f
+#define RATCHET_RATE_LO  2.0f
+#define RATCHET_F_LO     3500.0f
+#define RATCHET_F_HI     6000.0f
+#define RATCHET_DECAY_MS 4.5f
+
 #define TONE_F_MIN   180.0f     /* 0%   时的音高 */
 #define TONE_F_MAX   3182.5f    /* 90% 时的音高：比滴滴声(3350)低 5%，便于区分 */
 #define TONE_RATE    16000.0f
 
 static volatile bool s_tone_on;
+static volatile bool s_glide_on = true;   /* 正弦滑音开关（棘轮不受影响） */
 static volatile int  s_tone_pct;
 
+/* ---- 棘轮任务：按进度密度发出"咔哒"（滑音层只有这一种声） ---- */
 static void tone_task(void *arg)
 {
     (void)arg;
     static int16_t buf[256 * 2];
-    float phase = 0.0f, phase2 = 0.0f, f = TONE_F_MIN, gain = 0.0f;
+    float click_acc = 0.0f;
+    float click_phase = 0.0f;
+    float click_f = RATCHET_F_LO;
+    int   click_left = 0;
+
     while (1) {
-        bool on = s_tone_on;
-        float pct = (float)s_tone_pct;
-        if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
-            if (!on && gain < 0.002f) {          /* 完全静音后挂起 */
-            gain = 0.0f;
-            phase = 0.0f;
-            phase2 = 0.0f;
-            f = TONE_F_MIN;
+        bool on = s_tone_on && s_glide_on;   /* 射箭过程中且开关打开 */
+        if (!on) {
+            click_left = 0;
+            click_acc = 0.0f;
             s_busy = false;
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         s_busy = true;
 
-        /* 指数映射；90% 时到达 3350 Hz（与滴滴声同音高），之后不再升高 */
-        float q = (pct > 90.0f ? 90.0f : pct) / 90.0f;
-        float ft = TONE_F_MIN * powf(TONE_F_MAX / TONE_F_MIN, q);
+        float pct = (float)s_tone_pct;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        float prog = pct / 100.0f;
+
+        /* 密度 10 → 2 Hz，频段 3500 → 6000 Hz */
+        float click_rate = RATCHET_RATE_HI + (RATCHET_RATE_LO - RATCHET_RATE_HI) * prog;
+        float click_f_t  = RATCHET_F_LO + (RATCHET_F_HI - RATCHET_F_LO) * prog;
+        click_acc += click_rate * 256.0f / TONE_RATE;
+        if (click_acc >= 1.0f) {
+            click_acc -= 1.0f;
+            click_left = 200;
+            click_phase = 0.0f;
+            click_f = click_f_t;
+        }
 
         for (int i = 0; i < 256; i++) {
-            /* 逐样本追踪目标频率 → 连续滑音，没有台阶 */
-            f += (ft - f) * 0.0008f;
-            phase += f / TONE_RATE;
-            if (phase >= 1.0f) phase -= 1.0f;
-            phase2 += (f * 1.004f) / TONE_RATE;     /* 轻微失谐，增加厚度 */
-            if (phase2 >= 1.0f) phase2 -= 1.0f;
-
-            float w = 2.0f * (float)M_PI * phase;
-            float w2 = 2.0f * (float)M_PI * phase2;
-            float v = 0.55f * sinf(w) + 0.22f * sinf(2.0f * w) + 0.10f * sinf(3.0f * w)
-                    + 0.13f * sinf(w2);
-
-            gain += ((on ? 1.0f : 0.0f) - gain) * 0.002f;   /* ~30 ms 淡入淡出 */
-            int32_t s = (int32_t)(v * gain * 13000.0f);   /* 滑音音量：之前 26000，按需求降到一半 */
+            int32_t s = 0;
+            if (click_left > 0) {
+                click_phase += click_f / TONE_RATE;
+                if (click_phase >= 1.0f) click_phase -= 1.0f;
+                float env = expf(-(200 - click_left) / (RATCHET_DECAY_MS * TONE_RATE / 1000.0f));
+                float cl = 0.55f * env * sinf(2.0f * (float)M_PI * click_phase);
+                s = (int32_t)(cl * (RATCHET_LEVEL / 6.4f) * 14000.0f);
+                click_left--;
+            }
             if (s > 30000) s = 30000;
             if (s < -30000) s = -30000;
             buf[2 * i] = (int16_t)s;
@@ -148,6 +164,7 @@ static void tone_task(void *arg)
         }
     }
 }
+
 
 void audio_tone_begin(void)
 {
@@ -161,6 +178,9 @@ void audio_tone_begin(void)
 }
 
 void audio_tone_progress(int pct) { s_tone_pct = pct; }
+
+void audio_set_glide(bool on) { s_glide_on = on; }
+bool audio_glide(void) { return s_glide_on; }
 void audio_tone_end(void) { if (s_tone_on) ESP_LOGI(TAG, "tone end"); s_tone_on = false; }
 
 

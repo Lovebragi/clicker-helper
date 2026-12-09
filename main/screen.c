@@ -103,11 +103,12 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
     lcd_set_landscape(false);
     lcd_clear(C_BG);
 
-    (void)0;     /* 竖屏宽度用 lcd_width() */
     const int H = lcd_height();    /* 240 */
+    const int W = lcd_width();     /* 135 */
     char buf[40];
     char b[8];
     batt_text(b, sizeof(b), batt_pct);
+
     const char *st_name = "READY";
     uint16_t st_col = C_DIM;
     switch (state) {
@@ -117,84 +118,72 @@ void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
     case 4: st_name = "RELEASED"; st_col = C_RED;    break;
     default: break;
     }
-    if (v->ok) {
-        snprintf(buf, sizeof(buf), "%s %s", st_name, b);
-    } else {
-        snprintf(buf, sizeof(buf), "wait %s", b);
-    }
-    header_bar("SHOT", buf);
 
-    /* ---- 进度条：沿设备长轴，顶满高度 ---- */
-    const int bx = 6, by = 16, bw = 46;
-    const int bh = H - by - 6;
-    lcd_fill_rect(bx, by, bw, bh, C_CARD);
-    lcd_frame_rect(bx, by, bw, bh, C_LINE);
+    /* ---- 进度条：顶满屏幕上下沿（不再留状态栏） ---- */
+    const int bx = 3, bw = 46;
+    const int bh = H;                    /* 从 y=0 到 y=H */
+    lcd_fill_rect(bx, 0, bw, bh, C_CARD);
+    lcd_frame_rect(bx, 0, bw, bh, C_LINE);
 
-    int inner_h = bh - 6;
+    const int inner_h = bh - 6;
     int fill_h = (progress * inner_h) / 100;
     if (fill_h > 0) {
         uint16_t col = C_GREEN;
         if (progress >= 95) col = C_RED;
         else if (progress >= 70) col = C_YELLOW;
 #if START_BAR_REVERSE
-        lcd_fill_rect(bx + 3, by + 3, bw - 6, fill_h, col);
+        lcd_fill_rect(bx + 3, 3, bw - 6, fill_h, col);
 #else
-        lcd_fill_rect(bx + 3, by + bh - 3 - fill_h, bw - 6, fill_h, col);
+        lcd_fill_rect(bx + 3, bh - 3 - fill_h, bw - 6, fill_h, col);
 #endif
     }
     for (int p = 20; p < 100; p += 20) {
-        int y = by + 3 + (p * inner_h) / 100;
+        int y = 3 + (p * inner_h) / 100;
         lcd_hline(bx + 2, y, bw - 4, C_LINE);
     }
 
-    /* ---- 右侧文字 ---- */
-    const int tx = bx + bw + 6;
-    snprintf(buf, sizeof(buf), "%d%%", progress);
-    lcd_text(buf, tx, by + 4, 3, st_col, (int)C_BG);
+    /* ---- 右侧数据列（原来的状态栏内容都挪到这里） ---- */
+    const int tx = bx + bw + 5;
 
-    lcd_text("tilt", tx, by + 44, 1, C_DIM, (int)C_BG);
+    /* 第 1 行：状态 + 电量 */
+    snprintf(buf, sizeof(buf), "%s", v->ok ? st_name : "WAIT");
+    lcd_text(buf, tx, 4, 1, st_col, (int)C_BG);
+    lcd_text(b, tx, 20, 1, C_DIM, (int)C_BG);
+
+    /* 进度百分比（大号） */
+    snprintf(buf, sizeof(buf), "%d%%", progress);
+    lcd_text(buf, tx, 40, 3, st_col, (int)C_BG);
+
+    /* 倾角 */
+    lcd_text("tilt", tx, 82, 1, C_DIM, (int)C_BG);
     snprintf(buf, sizeof(buf), "%d %s", tilt_deg, bow_up ? "UP" : "--");
-    lcd_text(buf, tx, by + 56, 1, bow_up ? C_GREEN : C_DIM, (int)C_BG);
+    lcd_text(buf, tx, 96, 1, bow_up ? C_GREEN : C_DIM, (int)C_BG);
 
     const char *hint = "put arrow";
     if (state == 1) hint = "hold 1.5s";
     else if (state == 2) hint = "nocked";
     else if (state == 3) hint = "draw...";
     else if (state == 4) hint = "release";
-    lcd_text(hint, tx, by + 76, 1, st_col, (int)C_BG);
+    lcd_text(hint, tx, 116, 1, st_col, (int)C_BG);
+
+    /* 实时读数 */
+    lcd_text("now", tx, 150, 1, C_DIM, (int)C_BG);
+    snprintf(buf, sizeof(buf), "%ld", (long)v->delta);
+    lcd_text(buf, tx, 164, 1, v->delta < 0 ? C_ORANGE : C_TEXT, (int)C_BG);
+
+    /* HX711 状态 */
+    snprintf(buf, sizeof(buf), "HX %s", v->ok ? "ok" : "--");
+    lcd_text(buf, tx, 190, 1, v->ok ? C_GREEN : C_RED, (int)C_BG);
 
     if (paused) {
-        /* 整屏暂停画面，避免和读数文字重叠 */
         lcd_clear(C_BG);
-        header_bar("PAUSE", "");
-        lcd_text_center(lcd_width() / 2, 90, 2, C_YELLOW, (int)C_BG, "PAUSED");
-        lcd_text_center(lcd_width() / 2, 140, 1, C_DIM, (int)C_BG, "K1: resume");
-        lcd_text_center(lcd_width() / 2, 158, 1, C_DIM, (int)C_BG, "2xK1: menu");
+        lcd_text_center(W / 2, 90, 2, C_YELLOW, (int)C_BG, "PAUSED");
+        lcd_text_center(W / 2, 140, 1, C_DIM, (int)C_BG, "K1: resume");
+        lcd_text_center(W / 2, 158, 1, C_DIM, (int)C_BG, "2xK1: menu");
     }
-
-    snprintf(buf, sizeof(buf), "now");
-    lcd_text(buf, tx, by + 104, 1, C_DIM, (int)C_BG);
-    snprintf(buf, sizeof(buf), "%ld", (long)v->delta);
-    lcd_text(buf, tx, by + 116, 1, v->delta < 0 ? C_ORANGE : C_TEXT, (int)C_BG);
-
-    lcd_text("pk", tx, by + 134, 1, C_DIM, (int)C_BG);
-    snprintf(buf, sizeof(buf), "%ld", (long)v->peak);
-    lcd_text(buf, tx, by + 146, 1, C_DIM, (int)C_BG);
-
-    if (cal_has_span()) {
-        snprintf(buf, sizeof(buf), "span %ld", (long)cal_span());
-    } else {
-        snprintf(buf, sizeof(buf), "no cal");
-    }
-    lcd_text(buf, tx, by + 164, 1, C_DIM, (int)C_BG);
-
-    lcd_text("K1x2", tx, H - 22, 1, C_DIM, (int)C_BG);
-    lcd_text("back", tx, H - 12, 1, C_DIM, (int)C_BG);
 
     lcd_flush();
 }
-
-/* ---------------- Calibration（横屏，三次射箭） ---------------- */
 
 void screen_calib(const cal_t *c, int batt_pct)
 {
@@ -276,18 +265,42 @@ void screen_calib(const cal_t *c, int batt_pct)
     lcd_flush();
 }
 
+
+/* ---- 颜色测试：长按 K2 进入，用来判断 RGB/BGR、反色是否正确 ---- */
+void screen_color_test(void)
+{
+    lcd_set_landscape(false);
+    lcd_clear(RGB565(0, 0, 0));
+
+    struct { const char *name; uint16_t col; } sw[] = {
+        {"RED",   RGB565(255, 0, 0)},
+        {"GREEN", RGB565(0, 255, 0)},
+        {"BLUE",  RGB565(0, 0, 255)},
+        {"WHITE", RGB565(255, 255, 255)},
+        {"YELLOW", RGB565(255, 255, 0)},
+    };
+    const int n = (int)(sizeof(sw) / sizeof(sw[0]));
+    const int h = lcd_height() / n;
+    for (int i = 0; i < n; i++) {
+        lcd_fill_rect(0, i * h, lcd_width(), h - 2, sw[i].col);
+        /* 黑字写在色块左上 */
+        lcd_text(sw[i].name, 4, i * h + 4, 1, RGB565(0, 0, 0), (int)sw[i].col);
+    }
+    lcd_flush();
+}
+
 /* ---------------- Setup（竖屏：亮度 / 音量） ---------------- */
 
 /* value: 右侧文字；blocks: 0~5 格进度块 */
 static void setup_row(int y, const char *name, const char *value, int blocks, bool focused)
 {
-    int x = 8, w = lcd_width() - 16, h = 54;
+    int x = 8, w = lcd_width() - 16, h = 30;
     uint16_t fill = focused ? C_ACCENT : C_CARD;
     lcd_fill_rect(x, y, w, h, fill);
     lcd_frame_rect(x, y, w, h, focused ? C_TEXT : C_LINE);
-    lcd_text(name, x + 6, y + 8, 1, focused ? C_DARK : C_TEXT, (int)fill);
-    lcd_text_right(value, x + w - 6, y + 5, 2, focused ? C_DARK : C_ACCENT, (int)fill);
-    int bx = x + 6, by = y + 30, bw = w - 12, bh = 14;
+    lcd_text(name, x + 6, y + 3, 1, focused ? C_DARK : C_TEXT, (int)fill);
+    lcd_text_right(value, x + w - 6, y + 1, 2, focused ? C_DARK : C_ACCENT, (int)fill);
+    int bx = x + 6, by = y + 20, bw = w - 12, bh = 7;
     for (int i = 0; i < 5; i++) {
         int seg = bw / 5 - 4;
         int sx = bx + i * (bw / 5);
@@ -297,7 +310,8 @@ static void setup_row(int y, const char *name, const char *value, int blocks, bo
     }
 }
 
-void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec, int batt_pct)
+void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
+                  bool auto_fix, bool glide, bool learn, int batt_pct)
 {
     lcd_set_landscape(false);
     lcd_clear(C_BG);
@@ -307,16 +321,23 @@ void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec, int batt_pct)
     header_bar("SETUP", b);
 
     char v[16];
+
     snprintf(v, sizeof(v), "%d%%", bl_pct);
-    setup_row(32, "Brightness", v, bl_pct / 20, focus == 0);
+    setup_row(24, "Bright", v, bl_pct / 20, focus == 0);
 
     snprintf(v, sizeof(v), "%d%%", vol_pct);
-    setup_row(92, "Volume", v, vol_pct / 20, focus == 1);
+    setup_row(56, "Volume", v, vol_pct / 20, focus == 1);
 
     if (off_sec > 0) snprintf(v, sizeof(v), "%ds", off_sec);
     else             snprintf(v, sizeof(v), "off");
     int blocks = off_sec <= 0 ? 0 : (off_sec >= 60 ? 5 : (off_sec >= 30 ? 3 : 1));
-    setup_row(152, "Auto off", v, blocks, focus == 2);
+    setup_row(88, "Auto off", v, blocks, focus == 2);
+
+    setup_row(120, "Auto fix", auto_fix ? "ON" : "OFF", auto_fix ? 5 : 0, focus == 3);
+
+    setup_row(152, "Glide SFX", glide ? "ON" : "OFF", glide ? 5 : 0, focus == 4);
+
+    setup_row(184, "Learn", learn ? "ON" : "OFF", learn ? 5 : 0, focus == 5);
 
     footer_hint("K1:chg K2:next", C_DIM);
     lcd_flush();

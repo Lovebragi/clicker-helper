@@ -35,6 +35,8 @@ typedef enum {
 
 #define SHOT_RELEASE_RATIO 0.72f   /* 撒放时读数约为峰值的 72%（实测 69~80%） */
 
+void         shot_set_auto_fix(bool on);
+void         shot_set_learn(bool on);      /* 每箭在线修正 开关 */   /* 举弓后自动重定基线 开关 */
 void         shot_reset(void);
 shot_state_t shot_state(void);
 int          shot_progress(void);      /* 0~100 */
