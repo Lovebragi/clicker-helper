@@ -121,4 +121,4 @@
 #define C_DARK   RGB565(0, 0, 0)            /* 黄底上的黑字 */
 
 /* 固件版本（主菜单顶部显示） */
-#define FW_VERSION "v0.2.5"
+#define FW_VERSION "v0.2.6"
