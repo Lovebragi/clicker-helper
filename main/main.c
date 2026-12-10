@@ -166,6 +166,10 @@ static void imu_task(void *arg)
             int16_t a[3] = {s.ax, s.ay, s.az};
             int16_t g[3] = {s.gx, s.gy, s.gz};
             cal_imu_feed(a, g, esp_timer_get_time() / 1000);
+            /* Learn 记录：只在举弓之后采 IMU，避开搭箭阶段的杂动作 */
+            if (trace_active() && shot_bow_up()) {
+                trace_imu(a, g, esp_timer_get_time() / 1000);
+            }
 
             /* 倾角：设备 X 轴与重力方向的夹角（倒立安装时举弓 ≈ 180°→取 0°） */
             float ax = (float)s.ax, ay = (float)s.ay, az = (float)s.az;
@@ -586,7 +590,7 @@ void app_main(void)
                     /* 百分比改成连续滑音：音高跟着进度走，越接近 100% 越高 */
                     if ((sev & (SHOT_EV_GLIDE | SHOT_EV_CONTACT)) && shot_bow_up()) audio_tone_begin();
                     if (s_learn && (sev & SHOT_EV_CONTACT) && !trace_active())
-                        trace_begin(now / 1000, cal_span(), shot_nock_level());
+                        trace_begin(now / 1000, cal_span(), shot_nock_level(), shot_bow_up());
                     if (shot_state() == SHOT_FILL && shot_bow_up()) audio_tone_progress(shot_progress());
                     if (sev & SHOT_EV_RELAX) audio_play(CLIP_ID_RELAX);
 
@@ -622,7 +626,7 @@ void app_main(void)
                         r.beeps   = s_beep_fired ? 1 : 0;
                         shotlog_append(&r);
                         if (trace_active())
-                            trace_end(r.pct_max, s_beep_fired ? 1 : 0, (int)s_imu_tilt);
+                            trace_end(r.pct_max, s_beep_fired ? 1 : 0, (int)s_imu_tilt, now / 1000);
                         ESP_LOGI(TAG, "released at %d%% (max %d%%), shot logged #%lu",
                                  shot_progress(), shot_progress_max(), (unsigned long)r.seq);
                     }

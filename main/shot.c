@@ -58,7 +58,13 @@ static bool    s_bow_ref_done;/* 举弓后是否已重取基线 */
 static bool    s_auto_fix_on = true;  /* Start 页自动修正开关 */
 static bool    s_learn_on = false;    /* 每箭在线修正标定 */
 static int64_t s_t_bow_settle;/* 弓立起来稳定的起始时刻 */
-static int     s_pct_max;     /* 本箭达到过的最大进度 */
+static int     s_pct_max;     /* max progress reached in this shot */
+static int32_t s_anchor;      /* gated baseline (frozen once decline starts) */
+static bool    s_declining;   /* true when reading has started to fall */
+static int64_t s_fill_t0;     /* FILL entry time (ms) */
+static int32_t s_draw_dur_ms = 3000;  /* learned personal draw duration */
+static int32_t s_steady_ms;   /* how long the reading has been flat */
+static int64_t s_prev_ms;     /* previous sample time */
 static int64_t s_t_hold;      /* 进入“压在箭杆上”的起始时刻 */
 static int     s_rise_cnt;
 static int32_t s_prev;
@@ -94,6 +100,9 @@ void shot_reset(void)
     s_bow_timer_on = false;
     s_e_level = 0;
     s_pct_max = 0;
+    s_declining = false;
+    s_anchor = 0;
+    s_steady_ms = 0;
     s_t_bow = 0;
     s_prev = 0;
     s_t_state = 0;
@@ -245,6 +254,9 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 s_progress = 0;
                 s_marks = 0;
                 s_pct_max = 0;
+    s_declining = false;
+    s_anchor = 0;
+    s_steady_ms = 0;
                 s_relax_done = false;
                 ev |= SHOT_EV_CONTACT;
                 ESP_LOGI(TAG, "contact: base %ld -> %ld", (long)s_s0, (long)a);
@@ -320,6 +332,10 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         break;
 
     case SHOT_FILL: {
+        if (s_fill_t0 == 0) {
+            s_fill_t0 = now_ms; s_declining = false;
+            s_anchor = a; s_steady_ms = 0; s_prev_ms = now_ms;
+        }
         /* 弓放下了：冻结进度（不涨、不发档位事件），等再立起来 */
         if (!s_bow_up) {
             s_prev = a;
@@ -329,10 +345,19 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         if (a > s_peak) s_peak = a;
         bool s_seen_rebound = (delta < NOCK_REBOUND_LEVEL);   /* now 掉到 100 万以下 */
 
+        int32_t rest_floor_ref = (s_rest > 200000) ? (s_rest - 160000) : 1000000;
         int32_t drop_thr = (int32_t)(span * DROP_SPAN_PCT);
         int32_t drop_peak = (int32_t)(s_peak * DROP_PEAK_PCT);
         if (drop_peak > drop_thr) drop_thr = drop_peak;
-        if (s_seen_rebound || (s_have_prev && (s_prev - a) > drop_thr)) {
+        /* 绝对底线：箭杆最细处也在平台的 90% 以上，跌破 72% 只可能是钢片已脱出 */
+        int32_t v_empty = 160000;
+        int32_t floor_lev = v_empty + (rest_floor_ref) * 76 / 100;
+        bool below_floor = (s_steady_ms >= 500) && (delta < floor_lev);
+        if (below_floor) {
+            ESP_LOGW(TAG, "release by floor: delta=%ld floor=%ld rest=%ld",
+                     (long)delta, (long)floor_lev, (long)s_rest);
+        }
+        if (s_seen_rebound || below_floor || (s_have_prev && (s_prev - a) > drop_thr)) {
             s_progress = 100;
             s_state = SHOT_DONE;
             s_t_state = now_ms;
@@ -349,48 +374,76 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 cal_update_span(s_shot_max);
                 ESP_LOGI(TAG, "e_level=%ld (cal_b=%ld rest=%ld) span=%ld ratio=%ld", (long)s_e_level, (long)cal_arrow_b(), (long)s_rest, (long)cal_span(), (long)cal_release_ratio());
             }
-            ESP_LOGI(TAG, "release: %ld -> %ld", (long)s_prev, (long)a);
+            if (s_fill_t0 && now_ms > s_fill_t0) {
+                int32_t d = (int32_t)(now_ms - s_fill_t0);
+                if (d > 500 && d < 15000) s_draw_dur_ms += (d - s_draw_dur_ms) / 4;
+            }
+            s_fill_t0 = 0;
+            ESP_LOGI(TAG, "release: %ld -> %ld (draw %ld ms)", (long)s_prev, (long)a, (long)s_draw_dur_ms);
             break;
         }
 
-        /* 进度：D 段起点（读数开始变大处）= 0%，一路走到 e = 100%
-           路径长度按读数变化量算：
-             上升段 = 峰值 - 起点，回落段 = 峰值 - e
-           e 由标定得到的「撒放前读数/峰值」比例估（默认 0.74 × 峰值） */
-        /* 进度：0% = 箭杆前端 u（进入箭头前的最低点），100% = 箭尖（delta≈0 → a = -rest）
-           路径 = u→y（上升段） + y→v（下降段） */
-        /* v（箭尖）：优先用标定出来的箭尖电平 b（直径 0 处的 delta），
-           没有标定时退回旧假设 delta=0 */
-        /* 箭尖电平 = TIP_RATIO × 搭箭平台（比例关系，9 箭实测 0.82~0.89）
-           行程 = (1 - TIP_RATIO) × 平台，progress = (-a) / 行程 × 100 */
+        /* ---- progress: time-driven first part + decline-driven tail ---- */
         int32_t rest = s_rest;
-        if (rest < 200000) rest = 200000;          /* 防止基线异常导致除零 */
-        float tip_ratio = (float)cal_release_ratio() / 1000.0f;   /* 默认 0.86，标定/Learn 修正 */
+        if (rest < 200000) rest = 200000;
+        float tip_ratio = (float)cal_release_ratio() / 1000.0f;
         if (tip_ratio < 0.60f || tip_ratio > 0.98f) tip_ratio = TIP_RATIO;
-        int32_t tip_delta = (int32_t)((float)rest * tip_ratio);   /* 箭尖处的 delta */
-        int32_t tip_a     = tip_delta - rest;      /* 箭尖处的 a（负值） */
-        int32_t travel    = -tip_a;                /* 正行程 */
-        if (travel < 1000) travel = 1000;
+        int32_t tip_delta = (int32_t)((float)rest * tip_ratio);
+        int32_t tip_a     = tip_delta - rest;
+        if (tip_a > -1000) tip_a = -1000;
         s_e_level = tip_a;
 
-        /* 进度起点 = 本箭峰值读数（a 空间）：拉弓时 a 停在峰值附近 -> 0%，
-           读数开始回落（撒放前 1 秒）才往 100% 走。
-           原来以 0 为起点，而拉弓时 a 是正值，进度恒为 0，pct_max 永远是 0。 */
-        int32_t ref = s_peak;
-        if (ref < 1000) ref = 1000;
-        int32_t denom = ref - tip_a;
-        if (denom < 2000) denom = 2000;
-        int p = (int)(((int64_t)(ref - a) * 100) / denom);
-        if (p < 0) p = 0;
-        if (p > 99) p = 99;                /* 100% 只由跌落事件给 */
-        /* 死区：读数累计变化超过 1.5% 量程才更新进度（挡缓慢漂移）；
-           进度可以是双向的——靠位后回缩时音调要跟着降下来 */
         int32_t dead = (int32_t)((float)span * 0.015f);
-        if (s_a_last == 0 || iabs32(a - s_a_last) > dead) {
-            s_a_last = a;
-            s_progress = p;
-            if (p > s_pct_max) s_pct_max = p;
+        int32_t step = s_have_prev ? iabs32(a - s_prev) : 0;
+
+        int32_t dtk = (int32_t)(now_ms - s_prev_ms);
+        if (dtk < 0) dtk = 0;
+        if (dtk > 500) dtk = 500;
+        s_prev_ms = now_ms;
+
+        /* gated baseline:
+           - flat -> slowly follow and count steady time
+           - rising (blade climbing the shaft) -> follow up quickly
+           - falling is only treated as pre-release AFTER >=800ms of steady hold,
+             otherwise the big 3.8M->1.68M drop at the start looks like a release */
+        if (!s_declining) {
+            if (step < dead) {
+                s_steady_ms += dtk;
+                s_anchor += (a - s_anchor) / 32;
+            } else {
+                if (a > s_anchor) s_anchor += (a - s_anchor) / 8;
+                if (s_steady_ms >= 800 && (s_anchor - a) > dead * 3) {
+                    s_declining = true;
+                }
+                s_steady_ms = 0;
+            }
         }
+        int32_t drop = s_anchor - a;
+        if (drop < 0) drop = 0;
+
+        /* part 1: elapsed draw time -> 0..70% */
+        int32_t dur = s_draw_dur_ms > 800 ? s_draw_dur_ms : 3000;
+        int32_t el  = (int32_t)(now_ms - s_fill_t0);
+        int p_time = (int)((int64_t)el * 70 / dur);
+        if (p_time < 0) p_time = 0;
+        if (p_time > 70) p_time = 70;
+
+        /* part 2: decline from anchor -> 70..99% */
+        int p_decl = 0;
+        if (s_declining) {
+            int32_t range = s_anchor - tip_a;
+            if (range < 2000) range = 2000;
+            int q = (int)((int64_t)drop * 29 / range);
+            if (q < 0) q = 0;
+            if (q > 29) q = 29;
+            p_decl = 70 + q;
+        }
+
+        int p = p_time > p_decl ? p_time : p_decl;
+        if (p < 0) p = 0;
+        if (p > 99) p = 99;
+        s_progress = p;
+        if (p > s_pct_max) s_pct_max = p;
 
         /* 语音档位：只发最高的那一档 */
         int mark = 0;
