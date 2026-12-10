@@ -6,6 +6,7 @@
  *   横屏 240x135 一行 30 字符
  */
 #include "screen.h"
+#include "rclock.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -21,6 +22,15 @@ static void header_bar(const char *title, const char *right)
 {
     lcd_fill_rect(0, 0, lcd_width(), 18, C_CARD);
     lcd_text(title, 4, 5, 1, C_ACCENT, C_CARD);
+    if (right && *right) lcd_text_right(right, lcd_width() - 4, 5, 1, C_DIM, C_CARD);
+    lcd_hline(0, 18, lcd_width(), C_LINE);
+}
+
+/* 无标题顶栏：左=时钟，右=电量 */
+static void status_bar(const char *left, const char *right)
+{
+    lcd_fill_rect(0, 0, lcd_width(), 18, C_CARD);
+    if (left && *left)  lcd_text(left, 4, 5, 1, C_TEXT, C_CARD);
     if (right && *right) lcd_text_right(right, lcd_width() - 4, 5, 1, C_DIM, C_CARD);
     lcd_hline(0, 18, lcd_width(), C_LINE);
 }
@@ -57,6 +67,20 @@ static void batt_text(char *buf, size_t n, int pct)
     }
 }
 
+/* 开机 logo：直接拷 135x240 RGB565 到帧缓冲（欢迎语音播放期间不黑屏） */
+extern const uint8_t splash_bin_start[] asm("_binary_splash_bin_start");
+
+void screen_splash(void)
+{
+    if (!lcd_ready()) return;
+    lcd_set_landscape(false);
+    uint16_t *fb = lcd_fb();
+    if (!fb) return;
+    size_t n = (size_t)lcd_width() * (size_t)lcd_height() * 2;
+    memcpy(fb, splash_bin_start, n);
+    lcd_flush();
+}
+
 /* ---------------- 菜单（竖屏） ---------------- */
 
 static void menu_button(int y, const char *label, bool focused)
@@ -75,13 +99,19 @@ void screen_menu(const hx_view_t *v, int focus, int batt_pct)
     lcd_set_landscape(false);
     lcd_clear(C_BG);
 
-    char b[16];
-    batt_text(b, sizeof(b), batt_pct);
-    header_bar("MAIN", b);                    /* 右：电量 */
-    /* 中间：版本号（状态栏内，与标题同一行） */
-    lcd_text_center(lcd_width() / 2, 5, 1, C_ACCENT, (int)C_CARD, FW_VERSION);
+    char hhmm[8], bat[8];
+    batt_text(bat, sizeof(bat), batt_pct);
+    rclock_hhmm(hhmm, sizeof(hhmm));
+    status_bar(hhmm, bat);                    /* 左：时间  右：电量 */
+
+    /* 副标题行：版本号（原来在顶栏中间，会和时钟挤在一起） */
+    {
+        char sub[24];
+        snprintf(sub, sizeof(sub), "clicker %s", FW_VERSION);
+        lcd_text_center(lcd_width() / 2, 22, 1, C_ACCENT, (int)C_BG, sub);
+    }
     /* 135 px 宽、8 px/字符 → 最多 16 字符，这里用 15 字符刚好 */
-    lcd_text_center(lcd_width() / 2, 20, 1, C_DIM, (int)C_BG, "StickS3 clicker");
+
 
     menu_button(34, "Start", focus == 0);
     menu_button(92, "Calib", focus == 1);

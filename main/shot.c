@@ -373,10 +373,16 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         if (travel < 1000) travel = 1000;
         s_e_level = tip_a;
 
-        int p = 0;
-        if (a < 0) p = (int)(((int64_t)(-a) * 100) / travel);
+        /* 进度起点 = 本箭峰值读数（a 空间）：拉弓时 a 停在峰值附近 -> 0%，
+           读数开始回落（撒放前 1 秒）才往 100% 走。
+           原来以 0 为起点，而拉弓时 a 是正值，进度恒为 0，pct_max 永远是 0。 */
+        int32_t ref = s_peak;
+        if (ref < 1000) ref = 1000;
+        int32_t denom = ref - tip_a;
+        if (denom < 2000) denom = 2000;
+        int p = (int)(((int64_t)(ref - a) * 100) / denom);
         if (p < 0) p = 0;
-        if (p > 99) p = 99;                /* 100% 只由跌落事件给 */                /* 100% 只由跌落事件给 */
+        if (p > 99) p = 99;                /* 100% 只由跌落事件给 */
         /* 死区：读数累计变化超过 1.5% 量程才更新进度（挡缓慢漂移）；
            进度可以是双向的——靠位后回缩时音调要跟着降下来 */
         int32_t dead = (int32_t)((float)span * 0.015f);

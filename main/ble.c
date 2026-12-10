@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "rclock.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -30,6 +31,8 @@ static const char *TAG = "ble";
 #define CAL_SLOTS       10
 #define CAL_REC_LEN     186496
 #define TRACE_SLOT_SIZE 8192
+#define SHOTLOG_SLOT    64
+#define SHOTLOG_MAGIC   0x534C4F47u
 #define TRACE_SLOTS     256
 #define TRACE_REC_LEN   8192
 
@@ -38,6 +41,7 @@ static const char *TAG = "ble";
 #define FRAME_END      0x04
 #define FRAME_CALLIST  0x05
 #define FRAME_TRLIST   0x06
+#define FRAME_SHOTLIST 0x07
 
 static bool s_ready;
 static volatile uint16_t s_conn = 0xFFFF;
@@ -47,6 +51,7 @@ static volatile int s_mtu = 23;
 static QueueHandle_t s_cmd_q;
 static const esp_partition_t *s_cal_part;
 static const esp_partition_t *s_trc_part;
+static const esp_partition_t *s_shot_part;
 static uint8_t s_io[4096];
 
 #if HAVE_NIMBLE
@@ -167,6 +172,85 @@ static void stream_region(const esp_partition_t *part, int slot, int slot_size, 
     ESP_LOGI(TAG, "stream %s slot %d done (%d bytes)", kind == 1 ? "cal" : "trace", slot, total);
 }
 
+/* ---------- shotlog summary stream (kind 3) ---------- */
+
+static uint32_t s_emit_off;
+
+static bool emit_data(const uint8_t *payload, int len)
+{
+    uint8_t frame[5 + 235];
+    int done = 0;
+    int pay = chunk_payload();
+    while (done < len) {
+        int take = len - done;
+        if (take > pay) take = pay;
+        frame[0] = FRAME_DATA;
+        uint32_t o = s_emit_off;
+        memcpy(&frame[1], &o, 4);
+        memcpy(&frame[5], payload + done, (size_t)take);
+        int rc = send_frame(frame, 5 + take);
+        int guard = 0;
+        while (rc != 0 && guard++ < 60) {
+            vTaskDelay(pdMS_TO_TICKS(4));
+            rc = send_frame(frame, 5 + take);
+        }
+        if (rc != 0) return false;
+        s_emit_off += (uint32_t)take;
+        done += take;
+    }
+    return true;
+}
+
+static void stream_shotlog(void)
+{
+    if (!s_shot_part) { ESP_LOGW(TAG, "no shotlog partition"); return; }
+    uint32_t total_slots = s_shot_part->size / SHOTLOG_SLOT;
+
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < total_slots; i++) {
+        uint32_t magic = 0;
+        if (esp_partition_read(s_shot_part, (size_t)i * SHOTLOG_SLOT, &magic, 4) != ESP_OK) break;
+        if (magic == SHOTLOG_MAGIC) count++;
+    }
+
+    uint32_t total = 4 + count * 60;
+    uint8_t meta[6];
+    meta[0] = FRAME_META;
+    meta[1] = 3;
+    memcpy(&meta[2], &total, 4);
+    if (send_frame(meta, 6) != 0) return;
+
+    s_emit_off = 0;
+    uint8_t buf[1000];
+    int n = 4;
+    memcpy(buf, &count, 4);
+
+    for (uint32_t i = 0; i < total_slots; i++) {
+        uint32_t magic = 0;
+        if (esp_partition_read(s_shot_part, (size_t)i * SHOTLOG_SLOT, &magic, 4) != ESP_OK) break;
+        if (magic != SHOTLOG_MAGIC) continue;
+        if (n + 60 > (int)sizeof(buf)) {
+            if (!emit_data(buf, n)) { ESP_LOGW(TAG, "emit aborted"); return; }
+            n = 4;
+            memcpy(buf, &count, 4);   /* 只有第一块带头部，后续块不含 */
+            n = 0;
+        }
+        uint32_t idx = i;
+        memcpy(buf + n, &idx, 4);
+        n += 4;
+        esp_partition_read(s_shot_part, (size_t)i * SHOTLOG_SLOT + 8, buf + n, 52);
+        n += 52;
+        esp_partition_read(s_shot_part, (size_t)i * SHOTLOG_SLOT + 60, buf + n, 4);
+        n += 4;
+    }
+    if (n > 0) emit_data(buf, n);
+
+    uint8_t endb = FRAME_END;
+    send_frame(&endb, 1);
+    ESP_LOGI(TAG, "shotlog streamed: %lu records, %lu bytes",
+             (unsigned long)count, (unsigned long)total);
+}
+
 /* ---------- command worker ---------- */
 
 static void ble_worker(void *arg)
@@ -175,7 +259,17 @@ static void ble_worker(void *arg)
     char cmd[24];
     while (1) {
         if (xQueueReceive(s_cmd_q, cmd, portMAX_DELAY) != pdTRUE) continue;
-        if (cmd[0] == 'L') send_list_cal();
+        if (cmd[0] == 'T' && cmd[1] >= '0' && cmd[1] <= '9') {
+            /* format: T<unix>[,<tz minutes>] */
+            char *comma = strchr(cmd, ',');
+            if (comma) {
+                *comma = 0;
+                rclock_set_tz(atoi(comma + 1));
+            }
+            rclock_set_unix((uint32_t)strtoul(&cmd[1], NULL, 10));
+        }
+        else if (cmd[0] == 'S') stream_shotlog();
+        else if (cmd[0] == 'L') send_list_cal();
         else if (cmd[0] == 'T') send_list_trace();
         else if (cmd[0] == 'c') {
             int slot = atoi(&cmd[1]);
@@ -309,6 +403,7 @@ bool ble_init(void)
 #if HAVE_NIMBLE
     s_cal_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "cal");
     s_trc_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "trace");
+    s_shot_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "shotlog");
     s_cmd_q = xQueueCreate(4, 24);
     if (!s_cmd_q) return false;
 

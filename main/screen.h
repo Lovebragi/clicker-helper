@@ -22,6 +22,7 @@ typedef struct {
 } hx_view_t;
 
 /* batt_pct < 0 表示读不到电池 */
+void screen_splash(void);   /* boot logo (shown while welcome voice plays) */
 void screen_menu(const hx_view_t *v, int focus, int batt_pct);
 void screen_start(const hx_view_t *v, int batt_pct, int progress, int state,
                   int tilt_deg, bool bow_up, bool paused, int shots, int beeps);

@@ -48,6 +48,7 @@
 #include "shotlog.h"
 #include "trace.h"
 #include "ble.h"
+#include "rclock.h"
 
 static const char *TAG = "app";
 
@@ -84,7 +85,8 @@ static bool s_learn = false;     /* 每箭在线修正标定 */
 static bool s_color_test;        /* 颜色测试页 */
 static bool s_spk_on = true;     /* 功放当前是否打开 */
 static int  s_shot_cnt;           /* 本会话撒放次数 */
-static int  s_beep_cnt;           /* 本会话滴滴次数 */
+static int  s_beep_cnt;           /* beep count this session */
+static int  s_clk_min = -1;      /* last drawn minute (menu clock refresh) */
 static int64_t s_spk_idle_t;     /* 播音结束的时刻（0=正在播/无）*/   /* 设备 X 轴与重力夹角（度） */
 static int32_t s_scale = HX_SCALE_DEFAULT;
 
@@ -222,6 +224,7 @@ void app_main(void)
     cal_init();
     shotlog_init();
     trace_init();
+    rclock_init();
     ble_init();   /* BLE: 手机直读标定/曲线 */   /* 读上次保存的标定值 */
 
     /* I2C：只有 PMIC 在这条总线上（G47/G48） */
@@ -317,7 +320,10 @@ void app_main(void)
     shot_set_auto_fix(s_auto_fix);
     shot_set_learn(s_learn);
     audio_set_glide(s_glide);
-    if (lcd_ok) lcd_set_backlight(s_bl_pct);   /* 应用保存的亮度 */
+    if (lcd_ok) lcd_set_backlight(s_bl_pct);
+
+    /* 先把开机画面画出来：欢迎语音要播 2~3 秒，别让屏幕黑着 */
+    if (lcd_ok) screen_splash();   /* 应用保存的亮度 */
     bool audio_ok = audio_init(bus);
     if (!audio_ok) ESP_LOGW(TAG, "ES8311 init failed, no sound");
     audio_set_volume(s_vol_pct);
@@ -708,7 +714,14 @@ void app_main(void)
                     }
                     break;
                 }
-                if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up(), s_paused, s_shot_cnt, s_beep_cnt);
+                /* 菜单顶栏显示时间：分钟变了就标脏重绘 */
+    {
+        char hhmm[8];
+        rclock_hhmm(hhmm, sizeof(hhmm));
+        int m = (hhmm[3] - '0') * 10 + (hhmm[4] - '0');
+        if (m != s_clk_min) { s_clk_min = m; dirty = true; }
+    }
+    if ((s_tick % START_DRAW_EVERY) == 0) screen_start(&s_view, pct, shot_progress(), (int)shot_state(), (int)s_imu_tilt, shot_bow_up(), s_paused, s_shot_cnt, s_beep_cnt);
                 break;
             case SCR_CALIB:
                 /* 记录中 10 Hz 刷新，其它状态按需 */

@@ -1,4 +1,5 @@
 #include "shotlog.h"
+#include "rclock.h"
 
 #include <string.h>
 
@@ -17,7 +18,7 @@ typedef struct {
     uint32_t magic;
     uint32_t seq;
     shot_rec_t rec;          /* 32 字节 */
-    uint8_t  pad[4];        /* 补齐到 64 字节：正好 64 条/4KB 扇区 */
+    uint32_t unix;          /* 记录时刻（已校准的墙钟，0=未校准） */        /* 补齐到 64 字节：正好 64 条/4KB 扇区 */
 } slot_t;
 
 void shotlog_init(void)
@@ -52,6 +53,7 @@ void shotlog_append(const shot_rec_t *r)
     slot.magic = SLOG_MAGIC;
     slot.rec = *r;
     slot.seq = r->seq;
+    slot.unix = rclock_unix();
 
     if ((idx % 64) == 0) {
         /* 每 64 条 = 正好 4 KB 一个扇区，写之前先擦掉 */
