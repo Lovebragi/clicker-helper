@@ -342,8 +342,8 @@ void app_main(void)
     }
 #endif
     /* 有记录且插着 USB（说明有人在读），或者开机按住 KEY1，就把记录发出去 */
-    if (cal_record_count() > 0 &&
-        (usb_serial_jtag_is_connected() || gpio_get_level(PIN_KEY1) == 0)) {
+    /* 只在开机时按住 KEY1 才导标定：插着 USB 就导会让启动日志被二进制刷满 */
+    if (cal_record_count() > 0 && gpio_get_level(PIN_KEY1) == 0) {
         ESP_LOGI(TAG, "dumping %d calibration records (binary frames)", cal_record_count());
         cal_dump_bin();
     }
