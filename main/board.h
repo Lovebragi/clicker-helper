@@ -24,6 +24,8 @@
 
 /* 135x240 的玻璃贴在 240x320 的控制器上 */
 #define LCD_GAP_PORT_X 52
+/* 180 度翻转后窗口起点移到对角：240-135-52 = 53，否则右边一列出界 */
+#define LCD_GAP_PORT_X_FLIP 53
 #define LCD_GAP_PORT_Y 40
 #define LCD_GAP_LAND_X 40
 #define LCD_GAP_LAND_Y 52
@@ -48,7 +50,10 @@
  * 如果横屏时字是倒的，用「横屏页里双击 KEY2」循环切换（会存到 NVS 记住），
  * 或者把这里改成 1 重新编译。
  */
-#define LCD_LAND_ROT_DEFAULT 1
+/* 横屏旋转：0 与 1 相差 180°。设备倒装在弓把上，取 0 = 上下倒转 */
+#define LCD_LAND_ROT_DEFAULT 0
+/* 竖屏是否 180° 翻转（匹配弓把安装方向） */
+#define LCD_PORTRAIT_FLIP_DEFAULT 1
 
 /* ---------------- I2C（只有 PMIC 用） ---------------- */
 #define PIN_I2C_SDA 47
@@ -116,4 +121,4 @@
 #define C_DARK   RGB565(0, 0, 0)            /* 黄底上的黑字 */
 
 /* 固件版本（主菜单顶部显示） */
-#define FW_VERSION "v0.2.4"
+#define FW_VERSION "v0.2.5"

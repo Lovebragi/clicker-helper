@@ -46,7 +46,7 @@ static bool s_ready;
 static bool s_land;
 static int  s_land_rot;
 static int  s_bl_pct = 100;
-static bool s_port_flip;   /* 竖屏是否 180° 翻转 */
+static bool s_port_flip = LCD_PORTRAIT_FLIP_DEFAULT;   /* 竖屏是否 180° 翻转 */
 static int  s_pclk_mhz = LCD_SPI_MHZ;
 static int  s_w = LCD_PANEL_W;
 static int  s_h = LCD_PANEL_H;
@@ -188,7 +188,9 @@ static void apply_orientation(void)
     } else {
         esp_lcd_panel_swap_xy(s_panel, false);
         esp_lcd_panel_mirror(s_panel, s_port_flip, s_port_flip);
-        esp_lcd_panel_set_gap(s_panel, LCD_GAP_PORT_X, LCD_GAP_PORT_Y);
+        esp_lcd_panel_set_gap(s_panel,
+                              s_port_flip ? LCD_GAP_PORT_X_FLIP : LCD_GAP_PORT_X,
+                              LCD_GAP_PORT_Y);
     }
 }
 
@@ -197,7 +199,7 @@ static void load_land_rot(void)
     nvs_handle_t h;
     uint8_t v = LCD_LAND_ROT_DEFAULT;
     if (nvs_open("lcd", NVS_READONLY, &h) == ESP_OK) {
-        if (nvs_get_u8(h, "rot2", &v) != ESP_OK) v = LCD_LAND_ROT_DEFAULT;
+        if (nvs_get_u8(h, "rot3", &v) != ESP_OK) v = LCD_LAND_ROT_DEFAULT;
         nvs_close(h);
     }
     s_land_rot = (v != 0) ? 1 : 0;
@@ -207,7 +209,7 @@ static void save_land_rot(void)
 {
     nvs_handle_t h;
     if (nvs_open("lcd", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "rot2", (uint8_t)s_land_rot);
+        nvs_set_u8(h, "rot3", (uint8_t)s_land_rot);
         nvs_commit(h);
         nvs_close(h);
     }

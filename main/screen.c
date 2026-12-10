@@ -74,6 +74,7 @@ void screen_splash(void)
 {
     if (!lcd_ready()) return;
     lcd_set_landscape(false);
+    lcd_set_portrait_flip(true);   /* 所有页面统一 180 度翻转 */
     uint16_t *fb = lcd_fb();
     if (!fb) return;
     size_t n = (size_t)lcd_width() * (size_t)lcd_height() * 2;
@@ -97,6 +98,7 @@ static void menu_button(int y, const char *label, bool focused)
 void screen_menu(const hx_view_t *v, int focus, int batt_pct)
 {
     lcd_set_landscape(false);
+    lcd_set_portrait_flip(true);   /* 所有页面统一 180 度翻转 */
     lcd_clear(C_BG);
 
     char hhmm[8], bat[8];
@@ -307,6 +309,7 @@ void screen_calib(const cal_t *c, int batt_pct)
 void screen_color_test(void)
 {
     lcd_set_landscape(false);
+    lcd_set_portrait_flip(true);   /* 所有页面统一 180 度翻转 */
     lcd_clear(RGB565(0, 0, 0));
 
     struct { const char *name; uint16_t col; } sw[] = {
@@ -351,6 +354,7 @@ void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
                   bool auto_fix, bool glide, bool learn, int batt_pct)
 {
     lcd_set_landscape(false);
+    lcd_set_portrait_flip(true);   /* 所有页面统一 180 度翻转 */
     lcd_clear(C_BG);
 
     char b[16];
