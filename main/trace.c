@@ -25,8 +25,8 @@
  *   +..  n_imu x 12 x i16 imu (ax ay az gx gy gz)
  *   +..  n_imu x u8       imu dt
  *
- * IMU is only captured from the moment the bow is raised: data before that
- * (nocking, fumbling) is not interesting and would waste the buffer.
+ * IMU is captured for the WHOLE shot (from contact). raise_ms marks when the
+ * bow actually went up, so analysis can look at the stable phase only.
  */
 #include "trace.h"
 
@@ -42,7 +42,7 @@ static const char *TAG = "trace";
 #define TRACE_SLOT     8192
 #define TRACE_HDR      56
 #define TRACE_MAX_N    500           /* strain: 50 s @ 10 SPS */
-#define TRACE_IMU_MAX  250           /* imu: 10 s @ 25 Hz */
+#define TRACE_IMU_MAX  400           /* imu: 16 s @ 25 Hz (whole shot) */
 #define IMU_UNIT_MS    4
 
 #define FLAG_BOW_UP    0x0001
@@ -77,6 +77,7 @@ static int      s_n;
 static int      s_imu_n;
 static int64_t  s_t_prev;
 static int64_t  s_t_prev_imu;
+static bool     s_raise_marked;
 static int64_t  s_t_start;
 static trace_hdr_t s_hdr;
 
@@ -140,7 +141,8 @@ void trace_begin(int64_t now_ms, int32_t span, int32_t rest, bool bow_up)
     s_imu_n = 0;
     s_t_start = now_ms;
     s_t_prev = now_ms;
-    s_t_prev_imu = 0;
+    s_t_prev_imu = now_ms;
+    s_raise_marked = bow_up;
     s_active = true;
 }
 
@@ -157,17 +159,15 @@ void trace_add(int32_t delta, int64_t now_ms)
     s_t_prev = now_ms;
 }
 
-/* called from the IMU task only while the bow is up */
-void trace_imu(const int16_t a[3], const int16_t g[3], int64_t now_ms)
+/* called for every IMU sample while a record is active (whole shot) */
+void trace_imu(const int16_t a[3], const int16_t g[3], int64_t now_ms, bool bow_up)
 {
     if (!s_active) return;
-    if (s_imu_n == 0) {
-        /* first IMU sample = bow raised */
+    /* first sample taken while the bow is up -> analysis split point */
+    if (!s_raise_marked && bow_up) {
         int64_t r = now_ms - s_t_start;
-        if (r < 0) r = 0;
-        if (s_hdr.flags & FLAG_BOW_UP) r = 0;
-        s_hdr.raise_ms = (uint32_t)r;
-        s_t_prev_imu = now_ms;
+        s_hdr.raise_ms = r > 0 ? (uint32_t)r : 0;
+        s_raise_marked = true;
     }
     if (s_imu_n >= TRACE_IMU_MAX) {
         s_hdr.flags |= FLAG_IMU_TRUNC;

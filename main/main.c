@@ -166,9 +166,9 @@ static void imu_task(void *arg)
             int16_t a[3] = {s.ax, s.ay, s.az};
             int16_t g[3] = {s.gx, s.gy, s.gz};
             cal_imu_feed(a, g, esp_timer_get_time() / 1000);
-            /* Learn 记录：只在举弓之后采 IMU，避开搭箭阶段的杂动作 */
-            if (trace_active() && shot_bow_up()) {
-                trace_imu(a, g, esp_timer_get_time() / 1000);
+            /* Learn 记录：IMU 全程采集；举弓时刻由 bow_up 打标（供分析切片） */
+            if (trace_active()) {
+                trace_imu(a, g, esp_timer_get_time() / 1000, shot_bow_up());
             }
 
             /* 倾角：设备 X 轴与重力方向的夹角（倒立安装时举弓 ≈ 180°→取 0°） */
