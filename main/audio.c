@@ -52,7 +52,8 @@ static volatile bool s_busy;        /* 兼容旧引用：任一路在播 */
 static volatile bool s_clip_busy;   /* play_samples（语音/滴滴）在播 */
 static SemaphoreHandle_t s_i2s_mtx;   /* 串行化 I2S 写入 */
 static volatile bool s_tone_busy;     /* 棘轮任务正在写 */
-static TaskHandle_t s_tone_task_h;
+static TaskHandle_t s_tone_task_h;   /* 旧名保留，实际是混音任务 */
+static TaskHandle_t s_mix_task_h;
 static volatile bool s_abort;     /* 新提示音抢占正在播的 */
 static volatile int s_playing;
 static int s_vol = 90;
@@ -109,77 +110,111 @@ static uint32_t charge_samples(void)
 #define TONE_RATE    16000.0f
 
 static volatile bool s_tone_on;
-static volatile bool s_glide_on = true;   /* 正弦滑音开关（棘轮不受影响） */
+static volatile bool s_glide_on = true;   /* 棘轮开关 */
 static volatile int  s_tone_pct;
 
-/* ---- 棘轮任务：按进度密度发出"咔哒"（滑音层只有这一种声） ---- */
-static void tone_task(void *arg)
+/* ---- 混音：唯一往 I2S 写的任务 ----
+   棘轮（实时合成） + 语音/滴滴（内存里的片段）相加后一起输出。
+   之前两路各自 write_pcm 抢同一个通道，语音会被棘轮挤得断断续续。 */
+#define MIX_FRAMES 256
+
+static const int16_t *volatile s_clip_buf;
+static volatile uint32_t s_clip_len;
+static volatile uint32_t s_clip_pos;
+static volatile bool     s_clip_run;
+static volatile int      s_clip_lead;     /* 播放前的静音样本数 */
+static SemaphoreHandle_t s_clip_done;
+
+static void mix_task(void *arg)
 {
     (void)arg;
-    static int16_t buf[256 * 2];
+    static int16_t st[MIX_FRAMES * 2];
+
     float click_acc = 0.0f;
     float click_phase = 0.0f;
     float click_f = RATCHET_F_LO;
     int   click_left = 0;
 
     while (1) {
-        bool on = s_tone_on && s_glide_on;   /* 射箭过程中且开关打开 */
-        if (!on) {
+        bool ratchet = s_tone_on && s_glide_on;
+        if (!ratchet) {
             click_left = 0;
             click_acc = 0.0f;
-            s_tone_busy = false;
-            s_busy = s_clip_busy;   /* 别踩到正在播的滴滴/语音 */
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
         }
-        s_busy = true;
-        s_tone_busy = true;
+        s_tone_busy = ratchet;
 
-        float pct = (float)s_tone_pct;
-        if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
-        float prog = pct / 100.0f;
-
-        /* 密度 10 → 2 Hz，频段 3500 → 6000 Hz */
-        float click_rate = RATCHET_RATE_HI + (RATCHET_RATE_LO - RATCHET_RATE_HI) * prog;
-        float click_f_t  = RATCHET_F_LO + (RATCHET_F_HI - RATCHET_F_LO) * prog;
-        click_acc += click_rate * 256.0f / TONE_RATE;
-        if (click_acc >= 1.0f) {
-            click_acc -= 1.0f;
-            click_left = 200;
-            click_phase = 0.0f;
-            click_f = click_f_t;
+        if (ratchet) {
+            float pct = (float)s_tone_pct;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            float prog = pct / 100.0f;
+            float click_rate = RATCHET_RATE_HI + (RATCHET_RATE_LO - RATCHET_RATE_HI) * prog;
+            float click_f_t  = RATCHET_F_LO + (RATCHET_F_HI - RATCHET_F_LO) * prog;
+            click_acc += click_rate * (float)MIX_FRAMES / TONE_RATE;
+            if (click_acc >= 1.0f) {
+                click_acc -= 1.0f;
+                click_left = 200;
+                click_phase = 0.0f;
+                click_f = click_f_t;
+            }
         }
 
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < MIX_FRAMES; i++) {
             int32_t s = 0;
-            if (click_left > 0) {
+
+            /* --- ratchet layer --- */
+            if (ratchet && click_left > 0) {
                 click_phase += click_f / TONE_RATE;
                 if (click_phase >= 1.0f) click_phase -= 1.0f;
                 float env = expf(-(200 - click_left) / (RATCHET_DECAY_MS * TONE_RATE / 1000.0f));
                 float cl = 0.55f * env * sinf(2.0f * (float)M_PI * click_phase);
-                s = (int32_t)(cl * (RATCHET_LEVEL / 6.4f) * 14000.0f);
+                s += (int32_t)(cl * (RATCHET_LEVEL / 6.4f) * 14000.0f);
                 click_left--;
             }
+
+            /* --- clip layer (voice / beep) --- */
+            if (s_clip_run && s_abort) {
+                s_clip_run = false;
+                if (s_clip_done) xSemaphoreGive(s_clip_done);
+            }
+            if (s_clip_run) {
+                if (s_clip_lead > 0) {
+                    s_clip_lead--;
+                } else if (s_clip_pos < s_clip_len) {
+                    s += s_clip_buf[s_clip_pos++];
+                } else {
+                    s_clip_run = false;
+                    if (s_clip_done) xSemaphoreGive(s_clip_done);
+                }
+            }
+
             if (s > 30000) s = 30000;
             if (s < -30000) s = -30000;
-            buf[2 * i] = (int16_t)s;
-            buf[2 * i + 1] = (int16_t)s;
+            st[2 * i] = (int16_t)s;
+            st[2 * i + 1] = (int16_t)s;
         }
-        if (!write_pcm(buf, sizeof(buf))) {
+
+        if (!write_pcm(st, sizeof(st))) {
             s_tone_on = false;
+            if (s_clip_run) {
+                s_clip_run = false;
+                if (s_clip_done) xSemaphoreGive(s_clip_done);
+            }
         }
     }
 }
 
+void audio_mix_start(void)
+{
+    if (!s_clip_done) s_clip_done = xSemaphoreCreateBinary();
+    if (!s_mix_task_h) xTaskCreate(mix_task, "mix", 4096, NULL, 4, &s_mix_task_h);
+}
 
 void audio_tone_begin(void)
 {
     if (!s_ok) return;
     ESP_LOGI(TAG, "tone begin");
-    if (!s_tone_task_h) {
-        xTaskCreate(tone_task, "tone", 4096, NULL, 4, &s_tone_task_h);
-    }
+    audio_mix_start();
     s_tone_pct = 0;
     s_tone_on = true;
 }
@@ -192,15 +227,9 @@ void audio_tone_end(void)
 {
     if (s_tone_on) ESP_LOGI(TAG, "tone end");
     s_tone_on = false;
-    /* 顺序保证：先拿一次互斥量 —— 拿到即说明此刻没有任何写入在进行；
-       而 s_tone_on 已为 false，棘轮任务之后不会再写。
-       再轮询 s_tone_busy 兜底（任务可能还没跑到循环边界）。 */
-    if (s_i2s_mtx) {
-        if (xSemaphoreTake(s_i2s_mtx, pdMS_TO_TICKS(400)) == pdTRUE) {
-            xSemaphoreGive(s_i2s_mtx);
-        }
-    }
-    for (int i = 0; i < 60 && s_tone_busy; i++) vTaskDelay(pdMS_TO_TICKS(1));
+    s_tone_busy = false;
+    /* 混音任务每个 MIX_FRAMES 周期清一次 busy，等它落地即可 */
+    for (int i = 0; i < 80 && s_tone_busy; i++) vTaskDelay(pdMS_TO_TICKS(1));
 }
 
 
@@ -251,44 +280,38 @@ void audio_play_beep(void)
 
 static void play_samples(const int16_t *data, uint32_t n)
 {
-    if (!s_ok || !data) return;
+    if (!s_ok || !data || n == 0) return;
+    audio_mix_start();
+
     s_clip_busy = true;
     s_busy = true;
-    ESP_LOGI(TAG, "play %u samples", (unsigned)n);
+    ESP_LOGI(TAG, "play %u samples (mixed with ratchet)", (unsigned)n);
 
-    /* 前导 120 ms 静音：codec/功放上电后前几十毫秒的声音会被吃掉 */
-    {
-        static int16_t pre[512 * 2];
-        for (int i = 0; i < 4; i++) {
-            if (!write_pcm(pre, sizeof(pre))) break;
-        }
+    /* 打断正在播的上一条（否则新提示要排队等它播完） */
+    if (s_clip_run) {
+        s_abort = true;
+        for (int i = 0; i < 120 && s_clip_run; i++) vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    s_abort = false;
+
+    /* 前导 120 ms 静音：codec/功放上电后前几十毫秒会被吃掉 */
+    s_clip_lead = (int)(CLIP_RATE * 120 / 1000);
+    s_clip_pos = 0;
+    s_clip_len = n;
+    s_clip_buf = data;
+    s_clip_run = true;
+
+    /* 等混音任务播完（最多 8 秒兜底） */
+    if (s_clip_done) {
+        xSemaphoreTake(s_clip_done, pdMS_TO_TICKS(8000));
+    } else {
+        while (s_clip_run) vTaskDelay(pdMS_TO_TICKS(5));
     }
 
-    const int chunk = 256;
-    static int16_t st[512];
-    uint32_t done = 0;
-    while (done < n) {
-        if (s_abort) break;
-        int nchunk = (n - done > (uint32_t)chunk) ? chunk : (int)(n - done);
-        for (int i = 0; i < nchunk; i++) {          /* 单声道 -> 双声道 */
-            int16_t v = data[done + i];
-            st[2 * i] = v;
-            st[2 * i + 1] = v;
-        }
-        if (!write_pcm(st, (size_t)nchunk * 4)) break;
-        done += nchunk;
-    }
-    /* 静音尾巴：避免最后一条 DMA 描述符被反复重播 */
-    {
-        static int16_t zero[512 * 2];
-        for (int i = 0; i < 6; i++) {
-            if (!write_pcm(zero, sizeof(zero))) break;
-        }
-    }
-    /* 通道常开（auto_clear 输出静音） */
-    ESP_LOGI(TAG, "play done");
+    s_clip_run = false;
     s_clip_busy = false;
-    s_busy = s_tone_busy;      /* 棘轮可能还在跑 */
+    s_busy = s_tone_busy;
+    ESP_LOGI(TAG, "play done");
 }
 
 static void play_clip(int id)
