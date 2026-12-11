@@ -18,6 +18,7 @@
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "es8311_codec.h"
 #include "freertos/FreeRTOS.h"
@@ -92,6 +93,31 @@ static bool write_pcm(const void *buf, size_t bytes)
 /* 嵌入的 sci-fi 充能音效（16 kHz 单声道 int16，0~7.7 s） */
 extern const uint8_t sfx_charge_start[] asm("_binary_sfx_charge_bin_start");
 extern const uint8_t sfx_charge_end[]   asm("_binary_sfx_charge_bin_end");
+/* 撒放提示音（16 kHz 单声道 int16，已去头尾静音） */
+extern const uint8_t sfx_laser_start[]  asm("_binary_sfx_laser_bin_start");
+extern const uint8_t sfx_laser_end[]    asm("_binary_sfx_laser_bin_end");
+extern const uint8_t sfx_garand_start[] asm("_binary_sfx_garand_bin_start");
+extern const uint8_t sfx_garand_end[]   asm("_binary_sfx_garand_bin_end");
+extern const uint8_t sfx_meow1_start[]  asm("_binary_sfx_meow1_bin_start");
+extern const uint8_t sfx_meow1_end[]    asm("_binary_sfx_meow1_bin_end");
+extern const uint8_t sfx_meow7_start[]  asm("_binary_sfx_meow7_bin_start");
+extern const uint8_t sfx_meow7_end[]    asm("_binary_sfx_meow7_bin_end");
+extern const uint8_t sfx_meow8_start[]  asm("_binary_sfx_meow8_bin_start");
+extern const uint8_t sfx_meow8_end[]    asm("_binary_sfx_meow8_bin_end");
+extern const uint8_t sfx_meowv_start[]  asm("_binary_sfx_meowv_bin_start");
+extern const uint8_t sfx_meowv_end[]    asm("_binary_sfx_meowv_bin_end");
+
+typedef struct { const uint8_t *s, *e; } sfx_t;
+static const sfx_t s_meows[] = {
+    { sfx_meow1_start, sfx_meow1_end },
+    { sfx_meow7_start, sfx_meow7_end },
+    { sfx_meow8_start, sfx_meow8_end },
+    { sfx_meowv_start, sfx_meowv_end },
+};
+#define MEOW_COUNT ((int)(sizeof(s_meows) / sizeof(s_meows[0])))
+
+static int s_release_cue = AUDIO_CUE_BEEP;
+
 static uint32_t charge_samples(void)
 {
     return (uint32_t)((sfx_charge_end - sfx_charge_start) / 2);
@@ -312,6 +338,46 @@ static void play_samples(const int16_t *data, uint32_t n)
     s_clip_busy = false;
     s_busy = s_tone_busy;
     ESP_LOGI(TAG, "play done");
+}
+
+void audio_set_release_cue(int kind)
+{
+    if (kind < 0) kind = 0;
+    if (kind >= AUDIO_CUE_COUNT) kind = AUDIO_CUE_COUNT - 1;
+    s_release_cue = kind;
+    ESP_LOGI(TAG, "release cue = %d", kind);
+}
+
+int audio_release_cue(void) { return s_release_cue; }
+
+void audio_play_release_cue(void)
+{
+    if (!s_ok) return;
+    switch (s_release_cue) {
+    case AUDIO_CUE_OFF:
+        return;
+    case AUDIO_CUE_BEEP:
+        audio_play_beep();
+        return;
+    case AUDIO_CUE_LASER:
+        play_samples((const int16_t *)sfx_laser_start,
+                     (uint32_t)((sfx_laser_end - sfx_laser_start) / 2));
+        return;
+    case AUDIO_CUE_GARAND:
+        play_samples((const int16_t *)sfx_garand_start,
+                     (uint32_t)((sfx_garand_end - sfx_garand_start) / 2));
+        return;
+    case AUDIO_CUE_MEOW: {
+        /* 每次随机挑一段猫叫 */
+        int k = (int)(esp_random() % (uint32_t)MEOW_COUNT);
+        const sfx_t *m = &s_meows[k];
+        ESP_LOGI(TAG, "release cue: meow %d", k);
+        play_samples((const int16_t *)m->s, (uint32_t)((m->e - m->s) / 2));
+        return;
+    }
+    default:
+        return;
+    }
 }
 
 static void play_clip(int id)

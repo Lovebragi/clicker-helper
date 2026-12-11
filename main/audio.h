@@ -30,6 +30,19 @@ bool audio_ready(void);
 bool audio_busy(void);
 /* 科幻滑音：进度 0~100 映射到音高，内部做平滑滑音 */
 void audio_play_beep(void);   /* 合成的"滴滴"提示音 */
+
+/* release cue selection */
+enum {
+    AUDIO_CUE_OFF = 0,
+    AUDIO_CUE_BEEP,
+    AUDIO_CUE_LASER,
+    AUDIO_CUE_GARAND,
+    AUDIO_CUE_MEOW,
+    AUDIO_CUE_COUNT
+};
+void audio_set_release_cue(int kind);
+int  audio_release_cue(void);
+void audio_play_release_cue(void);
 void audio_tone_begin(void);
 void audio_tone_progress(int pct);
 void audio_set_glide(bool on);   /* 只开关正弦滑音，棘轮不受影响 */
