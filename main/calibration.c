@@ -229,7 +229,7 @@ static void write_shot(int k)
     cal_shot_t sh = {0};
     sh.n_hx = (uint16_t)s_shot_n[k];
     portENTER_CRITICAL(&s_mux);
-    sh.n_imu = (uint16_t)s_imu_n;
+    sh.n_imu = (uint16_t)(s_imu_n > CAL_IMU_MAX ? CAL_IMU_MAX : s_imu_n);
     portEXIT_CRITICAL(&s_mux);
     sh.dur_ms = s_cal.last_dur;
     sh.hx_start_ms = s_hx_start_ms;

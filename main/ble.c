@@ -115,7 +115,7 @@ static void send_list_trace(void)
         uint32_t magic = 0;
         if (!s_trc_part) break;
         if (esp_partition_read(s_trc_part, (size_t)i * TRACE_SLOT_SIZE, &magic, 4) != ESP_OK) break;
-        if (magic != 0x31435254u) continue;                 /* "TRC1" */
+        if (magic != 0x31435254u && magic != 0x32435254u) continue;  /* TRC1 or TRC2 */
         out[3 + (i >> 3)] |= (uint8_t)(1u << (i & 7));
         cnt++;
     }
