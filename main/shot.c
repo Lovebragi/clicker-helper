@@ -11,6 +11,7 @@
 #include "shot.h"
 
 #include <string.h>
+#include <math.h>
 
 #include "board.h"
 #include "calibration.h"
@@ -412,7 +413,7 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 s_anchor += (a - s_anchor) / 32;
             } else {
                 if (a > s_anchor) s_anchor += (a - s_anchor) / 8;
-                if (s_steady_ms >= 800 && (s_anchor - a) > dead * 3) {
+                if (s_steady_ms >= 600 && (s_anchor - a) > dead * 3) {
                     s_declining = true;
                 }
                 s_steady_ms = 0;
@@ -424,7 +425,13 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         /* part 1: elapsed draw time -> 0..70% */
         int32_t dur = s_draw_dur_ms > 800 ? s_draw_dur_ms : 3000;
         int32_t el  = (int32_t)(now_ms - s_fill_t0);
-        int p_time = (int)((int64_t)el * 70 / dur);
+        /* asymptotic ramp: 0 -> 70%, never overshoots, works for 0.2 s and 7 s draws */
+        float tau = (float)dur / 1000.0f;      /* time constant from learned draw time */
+        if (tau < 0.4f) tau = 0.4f;
+        if (tau > 4.0f) tau = 4.0f;
+        float ef = (float)el / 1000.0f;
+        if (ef < 0) ef = 0;
+        int p_time = (int)(70.0f * (1.0f - expf(-ef / tau)));
         if (p_time < 0) p_time = 0;
         if (p_time > 70) p_time = 70;
 
