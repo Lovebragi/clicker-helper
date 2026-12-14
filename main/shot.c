@@ -121,6 +121,14 @@ bool shot_active(void) { return s_state == SHOT_FILL || s_state == SHOT_DONE; }
 
 bool shot_bow_up(void) { return s_bow_up; }
 
+/* draw start = whichever happened later: bow raised or arrow contact */
+static int64_t draw_start_ms(void)
+{
+    int64_t t = s_t_contact;
+    if (s_bow_timer_on && s_t_bow > t) t = s_t_bow;
+    return t;
+}
+
 uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
 {
     uint32_t ev = 0;
@@ -376,7 +384,8 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 ESP_LOGI(TAG, "e_level=%ld (cal_b=%ld rest=%ld) span=%ld ratio=%ld", (long)s_e_level, (long)cal_arrow_b(), (long)s_rest, (long)cal_span(), (long)cal_release_ratio());
             }
             {
-                int64_t d0 = s_bow_timer_on ? s_t_bow : s_fill_t0;
+                int64_t d0 = draw_start_ms();
+                if (d0 == 0) d0 = s_fill_t0;
                 if (d0 && now_ms > d0) {
                     int32_t d = (int32_t)(now_ms - d0);
                     if (d > 500 && d < 15000) s_draw_dur_ms += (d - s_draw_dur_ms) / 4;
@@ -428,7 +437,8 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         /* part 1: elapsed draw time -> 0..70% */
         int32_t dur = s_draw_dur_ms > 800 ? s_draw_dur_ms : 3000;
         /* draw starts when the bow goes vertical (s_t_bow), not at FILL entry */
-        int64_t draw_t0 = s_bow_timer_on ? s_t_bow : s_fill_t0;
+        int64_t draw_t0 = draw_start_ms();
+        if (draw_t0 == 0) draw_t0 = s_fill_t0;
         int32_t el  = (int32_t)(now_ms - draw_t0);
         /* asymptotic ramp: 0 -> 70%, never overshoots, works for 0.2 s and 7 s draws */
         /* tau = 1/4 of the learned draw time: reaches ~60% at the typical draw time
@@ -509,4 +519,4 @@ int32_t shot_e_level(void) { return s_e_level; }
 int32_t shot_u_level(void) { return s_u_level; }
 int     shot_progress_max(void) { return s_pct_max; }
 int64_t shot_contact_ms(void) { return s_t_contact; }
-int64_t shot_bow_start_ms(void) { return s_t_bow; }
+int64_t shot_bow_start_ms(void) { return draw_start_ms(); }
