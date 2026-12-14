@@ -426,9 +426,11 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
         int32_t dur = s_draw_dur_ms > 800 ? s_draw_dur_ms : 3000;
         int32_t el  = (int32_t)(now_ms - s_fill_t0);
         /* asymptotic ramp: 0 -> 70%, never overshoots, works for 0.2 s and 7 s draws */
-        float tau = (float)dur / 1000.0f;      /* time constant from learned draw time */
+        /* tau = 1/4 of the learned draw time: reaches ~60% at the typical draw time
+           and keeps creeping slowly afterwards (the tail 70-99 comes from the decline) */
+        float tau = (float)dur / 4000.0f;
         if (tau < 0.4f) tau = 0.4f;
-        if (tau > 4.0f) tau = 4.0f;
+        if (tau > 1.2f) tau = 1.2f;
         float ef = (float)el / 1000.0f;
         if (ef < 0) ef = 0;
         int p_time = (int)(70.0f * (1.0f - expf(-ef / tau)));
