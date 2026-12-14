@@ -168,7 +168,13 @@ static void stream_region(const esp_partition_t *part, int slot, int slot_size, 
         off += n;
     }
     uint8_t endb = FRAME_END;
-    send_frame(&endb, 1);
+    int erc = send_frame(&endb, 1);
+    int eguard = 0;
+    while (erc != 0 && eguard++ < 60) {
+        vTaskDelay(pdMS_TO_TICKS(4));
+        erc = send_frame(&endb, 1);
+    }
+    if (erc != 0) ESP_LOGW(TAG, "END frame failed rc=%d", erc);
     ESP_LOGI(TAG, "stream %s slot %d done (%d bytes)", kind == 1 ? "cal" : "trace", slot, total);
 }
 
