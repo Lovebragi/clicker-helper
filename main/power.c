@@ -124,8 +124,13 @@ int power_batt_percent(int mv)
 }
 
 /* 只改 PYG3 电平（方向/推挽由 power_spk_enable 配好） */
+static bool s_spk_on_state;
+
+bool power_spk_is_on(void) { return s_spk_on_state; }
+
 bool power_spk_level(bool on)
 {
+    s_spk_on_state = on;
     return pmic_update(0x11, on ? 0x08 : 0x00, on ? 0x00 : 0x08);
 }
 
@@ -154,6 +159,7 @@ bool power_spk_enable(bool on)
     ok &= pmic_update(0x10, 0x08, 0x00);
     ok &= pmic_update(0x13, 0x00, 0x08);
     ok &= pmic_update(0x11, on ? 0x08 : 0x00, on ? 0x00 : 0x08);
+    s_spk_on_state = on;
     return ok;
 }
 

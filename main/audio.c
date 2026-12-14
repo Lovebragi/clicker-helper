@@ -321,7 +321,9 @@ static void play_samples(const int16_t *data, uint32_t n)
     s_abort = false;
 
     /* 前导 120 ms 静音：codec/功放上电后前几十毫秒会被吃掉 */
-    s_clip_lead = (int)(CLIP_RATE * 120 / 1000);
+    /* amp already warm (Start screen keeps it on) -> almost no lead-in */
+    s_clip_lead = power_spk_is_on() ? (int)(CLIP_RATE * 8 / 1000)
+                                    : (int)(CLIP_RATE * 120 / 1000);
     s_clip_pos = 0;
     s_clip_len = n;
     s_clip_buf = data;
