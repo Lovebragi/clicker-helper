@@ -51,4 +51,5 @@ int32_t shot_e_level(void);
 int32_t shot_u_level(void);
 int     shot_progress_max(void);
 int64_t shot_contact_ms(void);
-int64_t shot_bow_start_ms(void);   /* time the bow went vertical (draw start) */
+int64_t shot_bow_start_ms(void);
+int     shot_hold_tilt(void);   /* tilt during the hold phase (deg) */   /* time the bow went vertical (draw start) */

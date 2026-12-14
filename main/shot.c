@@ -82,7 +82,9 @@ static bool    s_have_prev;
 static bool    s_relax_done;   /* 这一箭是否已提示过放松 */
 static bool    s_bow_timer_on; /* 举弓计时是否在跑 */
 static bool    s_bow_was_up;   /* 这一箭是否举过弓（滴滴的前提） */
-static int64_t s_t_bow;        /* 举弓开始时刻 */
+static int64_t s_t_bow;        /* bow-up start time */
+static float   s_hold_tilt;    /* tilt during the hold phase (EMA) */
+static int     s_hold_n;       /* hold samples seen */
 
 static int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
 
@@ -262,6 +264,8 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 s_peak = (a > s_s0) ? a : s_s0;
                 s_progress = 0;
                 s_marks = 0;
+                s_hold_tilt = (float)tilt_deg;
+                s_hold_n = 0;
                 s_pct_max = 0;
     s_declining = false;
     s_anchor = 0;
@@ -423,6 +427,8 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
             if (step < dead) {
                 s_steady_ms += dtk;
                 s_anchor += (a - s_anchor) / 32;
+                s_hold_tilt += ((float)tilt_deg - s_hold_tilt) * 0.12f;
+                s_hold_n++;
             } else {
                 if (a > s_anchor) s_anchor += (a - s_anchor) / 8;
                 if (s_steady_ms >= 600 && (s_anchor - a) > dead * 3) {
@@ -520,3 +526,4 @@ int32_t shot_u_level(void) { return s_u_level; }
 int     shot_progress_max(void) { return s_pct_max; }
 int64_t shot_contact_ms(void) { return s_t_contact; }
 int64_t shot_bow_start_ms(void) { return draw_start_ms(); }
+int shot_hold_tilt(void) { return (int)(s_hold_tilt + 0.5f); }
