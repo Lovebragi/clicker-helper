@@ -375,9 +375,12 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
                 cal_update_span(s_shot_max);
                 ESP_LOGI(TAG, "e_level=%ld (cal_b=%ld rest=%ld) span=%ld ratio=%ld", (long)s_e_level, (long)cal_arrow_b(), (long)s_rest, (long)cal_span(), (long)cal_release_ratio());
             }
-            if (s_fill_t0 && now_ms > s_fill_t0) {
-                int32_t d = (int32_t)(now_ms - s_fill_t0);
-                if (d > 500 && d < 15000) s_draw_dur_ms += (d - s_draw_dur_ms) / 4;
+            {
+                int64_t d0 = s_bow_timer_on ? s_t_bow : s_fill_t0;
+                if (d0 && now_ms > d0) {
+                    int32_t d = (int32_t)(now_ms - d0);
+                    if (d > 500 && d < 15000) s_draw_dur_ms += (d - s_draw_dur_ms) / 4;
+                }
             }
             s_fill_t0 = 0;
             ESP_LOGI(TAG, "release: %ld -> %ld (draw %ld ms)", (long)s_prev, (long)a, (long)s_draw_dur_ms);
@@ -424,7 +427,9 @@ uint32_t shot_feed(int32_t delta, int64_t now_ms, int32_t span, int tilt_deg)
 
         /* part 1: elapsed draw time -> 0..70% */
         int32_t dur = s_draw_dur_ms > 800 ? s_draw_dur_ms : 3000;
-        int32_t el  = (int32_t)(now_ms - s_fill_t0);
+        /* draw starts when the bow goes vertical (s_t_bow), not at FILL entry */
+        int64_t draw_t0 = s_bow_timer_on ? s_t_bow : s_fill_t0;
+        int32_t el  = (int32_t)(now_ms - draw_t0);
         /* asymptotic ramp: 0 -> 70%, never overshoots, works for 0.2 s and 7 s draws */
         /* tau = 1/4 of the learned draw time: reaches ~60% at the typical draw time
            and keeps creeping slowly afterwards (the tail 70-99 comes from the decline) */
@@ -504,3 +509,4 @@ int32_t shot_e_level(void) { return s_e_level; }
 int32_t shot_u_level(void) { return s_u_level; }
 int     shot_progress_max(void) { return s_pct_max; }
 int64_t shot_contact_ms(void) { return s_t_contact; }
+int64_t shot_bow_start_ms(void) { return s_t_bow; }

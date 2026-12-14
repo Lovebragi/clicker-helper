@@ -626,7 +626,7 @@ void app_main(void)
                         r.e_level = shot_e_level();
                         r.pct_rel = (int16_t)shot_progress();
                         r.pct_max = (int16_t)shot_progress_max();
-                        r.dur_ms  = (uint16_t)(now / 1000 - shot_contact_ms());
+                        r.dur_ms  = (uint16_t)(now / 1000 - shot_bow_start_ms() / 1000);
                         r.u_level = shot_u_level();
                         r.rest    = shot_nock_level();
                         r.span_used = cal_span();
