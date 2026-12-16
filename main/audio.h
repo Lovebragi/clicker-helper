@@ -32,7 +32,8 @@ bool audio_busy(void);
 void audio_play_beep(void);
 void audio_play_pickup(void);
 void audio_play_nock(void);
-void audio_play_relax(void);   /* theme-aware relax voice */   /* theme-aware nock voice */
+void audio_play_relax(void);
+void audio_play_welcome(void);   /* theme-aware boot welcome */   /* theme-aware relax voice */   /* theme-aware nock voice */
 /* themes */
 enum {
     AUDIO_THEME_DEFAULT = 0,

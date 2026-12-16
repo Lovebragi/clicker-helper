@@ -383,10 +383,19 @@ void audio_play_relax(void)
 void audio_play_nock(void)
 {
     if (s_theme == AUDIO_THEME_TEEMO) {
-        int id = TM_NOCK_ID + (int)(esp_random() % 2);
-        audio_play(id);
+        /* segment 1 is the boot welcome now; nock = segment 2 only */
+        audio_play(TM_NOCK_ID + 1);
     } else {
         audio_play(CLIP_ID_NOCK);
+    }
+}
+
+void audio_play_welcome(void)
+{
+    if (s_theme == AUDIO_THEME_TEEMO) {
+        audio_play(TM_NOCK_ID);   /* yuumi final v2 segment 1 */
+    } else {
+        audio_play(CLIP_ID_WELCOME);
     }
 }
 
@@ -713,7 +722,7 @@ void audio_diag_boot(void)
     power_spk_level(true);
     audio_set_volume(s_vol);      /* 用用户设置里保存的音量 */
     ESP_LOGI(TAG, "boot audio: welcome, vol=%d%%", s_vol);
-    audio_play(CLIP_ID_WELCOME);
+    audio_play_welcome();
 }
 
 /* 官方注意事项：电池供电时音量建议 <75%，否则可能因功率过大意外重启 */
