@@ -77,7 +77,8 @@ static int32_t s_prev_delta;
 static int32_t s_zero_track;   /* 静息基准（跟踪 raw 最小值） */
 static int s_idle_cnt;
 static volatile float s_imu_tilt;
-static volatile bool  s_imu_face_down;   /* screen faces down, within 15 deg of horizontal */
+static volatile bool  s_imu_face_down;
+static volatile float s_imu_z;            /* az/n: +1 = screen faces down */   /* screen faces down, within 15 deg of horizontal */
 static bool     s_pickup_armed;   /* after a shot, waiting to play pick-arrows */
 static int64_t  s_pickup_t0;      /* when the face-down condition started */
 static bool s_beep_fired;   /* 这一箭是否已经响过滴滴 */
@@ -193,7 +194,8 @@ static void imu_task(void *arg)
                 if (c > 1.0f) c = 1.0f;
                 s_imu_tilt = acosf(c) * 57.29578f;
                 /* screen normal = Z (negated): flat screen-up az=-1g, screen-down az=+1g */
-                s_imu_face_down = (az / n) > 0.966f;
+                s_imu_z = az / n;
+                s_imu_face_down = s_imu_z > 0.966f;
             }
         }
         /* 标定记录时 100 Hz，平时 25 Hz 省电 */
@@ -661,6 +663,16 @@ void app_main(void)
             }
 
             /* 每个样本一行：PC 端实时窗口用（10 Hz） */
+            {
+                static bool last_fd;
+                if (s_imu_face_down != last_fd) {
+                    last_fd = s_imu_face_down;
+                    ESP_LOGI(TAG, "face_down=%d z=%.2f (screen facing %s)",
+                             (int)s_imu_face_down, (double)s_imu_z,
+                             s_imu_face_down ? "DOWN" : "UP/other");
+                }
+            }
+
             /* ---- play pickup voice: after release cue, screen-down for 2 s ---- */
             if (s_screen == SCR_START && !s_paused && s_pickup_armed) {
                 if (!audio_busy() && s_imu_face_down) {
