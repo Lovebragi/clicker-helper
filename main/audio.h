@@ -38,6 +38,7 @@ void audio_play_welcome(void);   /* theme-aware boot welcome */   /* theme-aware
 enum {
     AUDIO_THEME_DEFAULT = 0,
     AUDIO_THEME_TEEMO,
+    AUDIO_THEME_CORKI,
     AUDIO_THEME_COUNT
 };
 void audio_set_theme(int theme);

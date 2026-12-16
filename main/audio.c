@@ -91,8 +91,6 @@ static bool write_pcm(const void *buf, size_t bytes)
 /* ---------------- 科幻滑音（代替百分比语音） ---------------- */
 
 /* 嵌入的 sci-fi 充能音效（16 kHz 单声道 int16，0~7.7 s） */
-extern const uint8_t sfx_charge_start[] asm("_binary_sfx_charge_bin_start");
-extern const uint8_t sfx_charge_end[]   asm("_binary_sfx_charge_bin_end");
 /* 撒放提示音（16 kHz 单声道 int16，已去头尾静音） */
 extern const uint8_t sfx_laser_start[]  asm("_binary_sfx_laser_bin_start");
 extern const uint8_t sfx_laser_end[]    asm("_binary_sfx_laser_bin_end");
@@ -130,6 +128,21 @@ extern const uint8_t sfx_tm_release2_start[] asm("_binary_sfx_tm_release2_bin_st
 extern const uint8_t sfx_tm_release2_end[]   asm("_binary_sfx_tm_release2_bin_end");
 extern const uint8_t sfx_tm_relax_start[]   asm("_binary_sfx_tm_relax_bin_start");
 extern const uint8_t sfx_tm_relax_end[]     asm("_binary_sfx_tm_relax_bin_end");
+extern const uint8_t sfx_ck_welcome_start[] asm("_binary_sfx_ck_welcome_bin_start");
+extern const uint8_t sfx_ck_welcome_end[]   asm("_binary_sfx_ck_welcome_bin_end");
+extern const uint8_t sfx_ck_nock1_start[] asm("_binary_sfx_ck_nock1_bin_start");
+extern const uint8_t sfx_ck_nock1_end[]   asm("_binary_sfx_ck_nock1_bin_end");
+extern const uint8_t sfx_ck_nock2_start[] asm("_binary_sfx_ck_nock2_bin_start");
+extern const uint8_t sfx_ck_nock2_end[]   asm("_binary_sfx_ck_nock2_bin_end");
+extern const uint8_t sfx_ck_pickup_start[] asm("_binary_sfx_ck_pickup_bin_start");
+extern const uint8_t sfx_ck_pickup_end[]   asm("_binary_sfx_ck_pickup_bin_end");
+extern const uint8_t sfx_ck_ratchet1_start[] asm("_binary_sfx_ck_ratchet1_bin_start");
+extern const uint8_t sfx_ck_ratchet1_end[]   asm("_binary_sfx_ck_ratchet1_bin_end");
+extern const uint8_t sfx_ck_ratchet2_start[] asm("_binary_sfx_ck_ratchet2_bin_start");
+extern const uint8_t sfx_ck_ratchet2_end[]   asm("_binary_sfx_ck_ratchet2_bin_end");
+extern const uint8_t sfx_ck_ratchet3_start[] asm("_binary_sfx_ck_ratchet3_bin_start");
+extern const uint8_t sfx_ck_ratchet3_end[]   asm("_binary_sfx_ck_ratchet3_bin_end");
+
 
 
 typedef struct { const uint8_t *s, *e; } sfx_t;
@@ -161,17 +174,32 @@ static const sfx_t s_tm_release[] = {
     { sfx_tm_release1_start, sfx_tm_release1_end },
     { sfx_tm_release2_start, sfx_tm_release2_end },
 };
+
+/* ---- Corki theme clips (coarse 0~24s segments + ready-to-fly) ---- */
+static const sfx_t s_ck_welcome[] = {
+    { sfx_ck_welcome_start, sfx_ck_welcome_end },
+};
+static const sfx_t s_ck_nock[] = {
+    { sfx_ck_nock1_start, sfx_ck_nock1_end },   /* coarse #3 */
+    { sfx_ck_nock2_start, sfx_ck_nock2_end },   /* 随时可以起飞 */
+};
+static const sfx_t s_ck_pickup[] = {
+    { sfx_ck_pickup_start, sfx_ck_pickup_end }, /* coarse #5 */
+};
+static const sfx_t s_ck_ratchet[] = {
+    { sfx_ck_ratchet1_start, sfx_ck_ratchet1_end },  /* coarse #2 */
+    { sfx_ck_ratchet2_start, sfx_ck_ratchet2_end },  /* coarse #6 */
+    { sfx_ck_ratchet3_start, sfx_ck_ratchet3_end },  /* coarse #8 */
+};
+#define CK_NOCK_ID    120
+#define CK_PICKUP_ID  122
+#define CK_WELCOME_ID 123
 #define TM_NOCK_ID    110
 #define TM_PICKUP_ID  112
 #define TM_RELEASE_ID 116
 #define TM_RELAX_ID   118
 
 static int s_release_cue = AUDIO_CUE_BEEP;
-
-static uint32_t charge_samples(void)
-{
-    return (uint32_t)((sfx_charge_end - sfx_charge_start) / 2);
-}
 
 /* 棘轮咔哒（参数来自调试页导出：level6.4 rate10->2 f3500->6000 Q6 decay4.5ms） */
 #define RATCHET_LEVEL    6.4f
@@ -217,7 +245,7 @@ static void mix_task(void *arg)
 
     while (1) {
         bool ratchet = s_tone_on && s_glide_on;
-        bool theme_ratchet = ratchet && (s_theme == AUDIO_THEME_TEEMO);
+        bool theme_ratchet = ratchet && (s_theme == AUDIO_THEME_TEEMO || s_theme == AUDIO_THEME_CORKI);
         if (!ratchet || theme_ratchet) {
             click_left = 0;
             click_acc = 0.0f;
@@ -299,10 +327,13 @@ void audio_tone_begin(void)
     ESP_LOGI(TAG, "tone begin");
     audio_mix_start();
     s_tone_pct = 0;
-    if (s_theme == AUDIO_THEME_TEEMO) {
+    if (s_theme == AUDIO_THEME_TEEMO || s_theme == AUDIO_THEME_CORKI) {
         if (!s_tone_on) {
-            int k = (int)(esp_random() % 2);
-            const sfx_t *cl = &s_tm_ratchet[k];
+            const sfx_t *cl;
+            if (s_theme == AUDIO_THEME_CORKI)
+                cl = &s_ck_ratchet[(int)(esp_random() % 3)];
+            else
+                cl = &s_tm_ratchet[(int)(esp_random() % 2)];
             s_tone_buf = (const int16_t *)cl->s;
             s_tone_len = (uint32_t)((cl->e - cl->s) / 2);
             s_tone_pos = 0;
@@ -366,6 +397,8 @@ void audio_play_pickup(void)
     int id;
     if (s_theme == AUDIO_THEME_TEEMO)
         id = TM_PICKUP_ID + (int)(esp_random() % 2);
+    else if (s_theme == AUDIO_THEME_CORKI)
+        id = CK_PICKUP_ID;
     else
         id = PICKUP_ID + (int)(esp_random() % 3);   /* three variants, random */
     xQueueSend(s_q, &id, 0);
@@ -382,7 +415,9 @@ void audio_play_relax(void)
 
 void audio_play_nock(void)
 {
-    if (s_theme == AUDIO_THEME_TEEMO) {
+    if (s_theme == AUDIO_THEME_CORKI) {
+        audio_play(CK_NOCK_ID + (int)(esp_random() % 2));
+    } else if (s_theme == AUDIO_THEME_TEEMO) {
         /* segment 1 is the boot welcome now; nock = segment 2 only */
         audio_play(TM_NOCK_ID + 1);
     } else {
@@ -392,7 +427,9 @@ void audio_play_nock(void)
 
 void audio_play_welcome(void)
 {
-    if (s_theme == AUDIO_THEME_TEEMO) {
+    if (s_theme == AUDIO_THEME_CORKI) {
+        audio_play(CK_WELCOME_ID);
+    } else if (s_theme == AUDIO_THEME_TEEMO) {
         audio_play(TM_NOCK_ID);   /* yuumi final v2 segment 1 */
     } else {
         audio_play(CLIP_ID_WELCOME);
@@ -504,6 +541,21 @@ void audio_play_release_cue(void)
 
 static void play_clip(int id)
 {
+    if (id >= CK_NOCK_ID && id < CK_NOCK_ID + 2) {
+        const sfx_t *cl = &s_ck_nock[id - CK_NOCK_ID];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
+    if (id == CK_PICKUP_ID) {
+        const sfx_t *cl = &s_ck_pickup[0];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
+    if (id == CK_WELCOME_ID) {
+        const sfx_t *cl = &s_ck_welcome[0];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
     if (id >= TM_NOCK_ID && id < TM_NOCK_ID + 2) {
         const sfx_t *cl = &s_tm_nock[id - TM_NOCK_ID];
         play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));

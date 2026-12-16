@@ -400,7 +400,7 @@ void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
                pickup ? 5 : 0, focus == 8);
 
     {
-        static const char *tnames[] = { "Default", "Teemo" };
+        static const char *tnames[] = { "Default", "Teemo", "Corki" };
         int k = (theme >= 0 && theme < AUDIO_THEME_COUNT) ? theme : 0;
         setup_cell(xr, y0 + 4 * step, cw, ch, "Theme", tnames[k], 0, focus == 9);
     }
