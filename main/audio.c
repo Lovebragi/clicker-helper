@@ -803,6 +803,9 @@ int audio_volume(void) { return s_vol; }
 
 void audio_stop(void)
 {
+    /* also end the tone/ratchet state: pausing or leaving Start must not
+       leave a synth ratchet running or a themed ratchet clip "stuck on" */
+    audio_tone_end();
     if (!s_q) return;
     xQueueReset(s_q);
 }
