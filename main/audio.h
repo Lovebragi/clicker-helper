@@ -31,7 +31,8 @@ bool audio_busy(void);
 /* 科幻滑音：进度 0~100 映射到音高，内部做平滑滑音 */
 void audio_play_beep(void);
 void audio_play_pickup(void);
-void audio_play_nock(void);   /* theme-aware nock voice */
+void audio_play_nock(void);
+void audio_play_relax(void);   /* theme-aware relax voice */   /* theme-aware nock voice */
 /* themes */
 enum {
     AUDIO_THEME_DEFAULT = 0,

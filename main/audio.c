@@ -128,6 +128,8 @@ extern const uint8_t sfx_tm_release1_start[] asm("_binary_sfx_tm_release1_bin_st
 extern const uint8_t sfx_tm_release1_end[]   asm("_binary_sfx_tm_release1_bin_end");
 extern const uint8_t sfx_tm_release2_start[] asm("_binary_sfx_tm_release2_bin_start");
 extern const uint8_t sfx_tm_release2_end[]   asm("_binary_sfx_tm_release2_bin_end");
+extern const uint8_t sfx_tm_relax_start[]   asm("_binary_sfx_tm_relax_bin_start");
+extern const uint8_t sfx_tm_relax_end[]     asm("_binary_sfx_tm_relax_bin_end");
 
 
 typedef struct { const uint8_t *s, *e; } sfx_t;
@@ -152,6 +154,9 @@ static const sfx_t s_tm_ratchet[] = {
     { sfx_tm_ratchet1_start, sfx_tm_ratchet1_end },
     { sfx_tm_ratchet2_start, sfx_tm_ratchet2_end },
 };
+static const sfx_t s_tm_relax[] = {
+    { sfx_tm_relax_start, sfx_tm_relax_end },
+};
 static const sfx_t s_tm_release[] = {
     { sfx_tm_release1_start, sfx_tm_release1_end },
     { sfx_tm_release2_start, sfx_tm_release2_end },
@@ -159,6 +164,7 @@ static const sfx_t s_tm_release[] = {
 #define TM_NOCK_ID    110
 #define TM_PICKUP_ID  112
 #define TM_RELEASE_ID 116
+#define TM_RELAX_ID   118
 
 static int s_release_cue = AUDIO_CUE_BEEP;
 
@@ -365,6 +371,15 @@ void audio_play_pickup(void)
     xQueueSend(s_q, &id, 0);
 }
 
+void audio_play_relax(void)
+{
+    if (s_theme == AUDIO_THEME_TEEMO) {
+        audio_play(TM_RELAX_ID);
+    } else {
+        audio_play(CLIP_ID_RELAX);
+    }
+}
+
 void audio_play_nock(void)
 {
     if (s_theme == AUDIO_THEME_TEEMO) {
@@ -487,6 +502,11 @@ static void play_clip(int id)
     }
     if (id >= TM_PICKUP_ID && id < TM_PICKUP_ID + 2) {
         const sfx_t *cl = &s_tm_pickup[id - TM_PICKUP_ID];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
+    if (id == TM_RELAX_ID) {
+        const sfx_t *cl = &s_tm_relax[0];
         play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
         return;
     }

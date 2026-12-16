@@ -636,7 +636,7 @@ void app_main(void)
                     if (s_learn && (sev & SHOT_EV_CONTACT) && !trace_active())
                         trace_begin(now / 1000, cal_span(), shot_nock_level(), shot_bow_up());
                     if (shot_state() == SHOT_FILL && shot_bow_up()) audio_tone_progress(shot_progress());
-                    if (sev & SHOT_EV_RELAX) audio_play(CLIP_ID_RELAX);
+                    if (sev & SHOT_EV_RELAX) audio_play_relax();
 
                     /* 一次举弓只响一次：到 90%（或以上）触发；响片回弹也触发（若还没响过） */
                     if (shot_state() == SHOT_IDLE) s_beep_fired = false;
