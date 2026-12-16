@@ -334,13 +334,13 @@ void screen_color_test(void)
 /* value: 右侧文字；blocks: 0~5 格进度块 */
 static void setup_row(int y, const char *name, const char *value, int blocks, bool focused)
 {
-    int x = 8, w = lcd_width() - 16, h = 24;
+    int x = 8, w = lcd_width() - 16, h = 21;
     uint16_t fill = focused ? C_ACCENT : C_CARD;
     lcd_fill_rect(x, y, w, h, fill);
     lcd_frame_rect(x, y, w, h, focused ? C_TEXT : C_LINE);
     lcd_text(name, x + 6, y + 1, 1, focused ? C_DARK : C_TEXT, (int)fill);
-    lcd_text_right(value, x + w - 6, y + 2, 2, focused ? C_DARK : C_ACCENT, (int)fill);
-    int bx = x + 6, by = y + 18, bw = w - 12, bh = 4;
+    lcd_text_right(value, x + w - 6, y + 1, 2, focused ? C_DARK : C_ACCENT, (int)fill);
+    int bx = x + 6, by = y + 17, bw = w - 12, bh = 3;
     for (int i = 0; i < 5; i++) {
         int seg = bw / 5 - 4;
         int sx = bx + i * (bw / 5);
@@ -351,7 +351,7 @@ static void setup_row(int y, const char *name, const char *value, int blocks, bo
 }
 
 void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
-                  bool auto_fix, bool glide, bool learn, int cue, bool pbar, int batt_pct)
+                  bool auto_fix, bool glide, bool learn, int cue, bool pbar, bool pickup, int batt_pct)
 {
     lcd_set_landscape(false);
     lcd_set_portrait_flip(true);   /* 所有页面统一 180 度翻转 */
@@ -364,31 +364,34 @@ void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
     char v[16];
 
     snprintf(v, sizeof(v), "%d%%", bl_pct);
-    setup_row(18, "Bright", v, bl_pct / 20, focus == 0);
+    setup_row(19, "Bright", v, bl_pct / 20, focus == 0);
 
     snprintf(v, sizeof(v), "%d%%", vol_pct);
-    setup_row(43, "Volume", v, vol_pct / 20, focus == 1);
+    setup_row(41, "Volume", v, vol_pct / 20, focus == 1);
 
     if (off_sec > 0) snprintf(v, sizeof(v), "%ds", off_sec);
     else             snprintf(v, sizeof(v), "off");
     int blocks = off_sec <= 0 ? 0 : (off_sec >= 60 ? 5 : (off_sec >= 30 ? 3 : 1));
-    setup_row(68, "Auto off", v, blocks, focus == 2);
+    setup_row(63, "Auto off", v, blocks, focus == 2);
 
-    setup_row(93, "Auto fix", auto_fix ? "ON" : "OFF", auto_fix ? 5 : 0, focus == 3);
+    setup_row(85, "Auto fix", auto_fix ? "ON" : "OFF", auto_fix ? 5 : 0, focus == 3);
 
-    setup_row(118, "Glide SFX", glide ? "ON" : "OFF", glide ? 5 : 0, focus == 4);
+    setup_row(107, "Glide SFX", glide ? "ON" : "OFF", glide ? 5 : 0, focus == 4);
 
-    setup_row(143, "Learn", learn ? "ON" : "OFF", learn ? 5 : 0, focus == 5);
+    setup_row(129, "Learn", learn ? "ON" : "OFF", learn ? 5 : 0, focus == 5);
 
     /* 6: release cue */
     {
         static const char *names[] = { "OFF", "BEEP", "LASER", "GAR", "MEOW" };
         int k = (cue >= 0 && cue < 5) ? cue : 0;
-        setup_row(168, "R cue", names[k], k == 0 ? 0 : 5, focus == 6);
+        setup_row(151, "R cue", names[k], k == 0 ? 0 : 5, focus == 6);
     }
 
     /* 7: start-screen progress bar */
-    setup_row(193, "P bar", pbar ? "ON" : "OFF", pbar ? 5 : 0, focus == 7);
+    setup_row(173, "P bar", pbar ? "ON" : "OFF", pbar ? 5 : 0, focus == 7);
+
+    /* 8: pickup voice */
+    setup_row(195, "Pickup", pickup ? "ON" : "OFF", pickup ? 5 : 0, focus == 8);
 
     footer_hint("K1:chg K2:next", C_DIM);
     lcd_flush();

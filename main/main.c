@@ -87,7 +87,8 @@ static bool s_auto_fix = true;   /* Start 页自动修正 */
 static bool s_glide = true;      /* 滑音开关 */
 static bool s_learn = false;
 static int  s_release_cue = AUDIO_CUE_BEEP;
-static bool s_pbar = true;   /* Start page progress bar */  /* release cue selection */     /* 每箭在线修正标定 */
+static bool s_pbar = true;   /* Start page progress bar */
+static bool s_pickup_on = true;   /* 'go pick arrows' voice enable */  /* release cue selection */     /* 每箭在线修正标定 */
 static bool s_color_test;        /* 颜色测试页 */
 static bool s_spk_on = true;     /* 功放当前是否打开 */
 static int  s_shot_cnt;           /* 本会话撒放次数 */
@@ -127,6 +128,7 @@ static void ui_load(void)
     uint8_t bl = 100, vol = 90, tmo = 15, afix = 1, glide = 1, learn = 0;
     uint8_t rcue = AUDIO_CUE_BEEP;
     uint8_t pbar = 1;
+    uint8_t pick = 1;
     if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "bl", &bl);
         nvs_get_u8(h, "vol", &vol);
@@ -136,6 +138,7 @@ static void ui_load(void)
         nvs_get_u8(h, "learn", &learn);
         nvs_get_u8(h, "rcue", &rcue);
         nvs_get_u8(h, "pbar", &pbar);
+        nvs_get_u8(h, "pick", &pick);
         nvs_close(h);
     }
     s_bl_pct = (bl >= 20 && bl <= 100) ? bl : 100;
@@ -146,6 +149,7 @@ static void ui_load(void)
     s_learn = (learn != 0);
     s_release_cue = (rcue < AUDIO_CUE_COUNT) ? (int)rcue : AUDIO_CUE_BEEP;
     s_pbar = (pbar != 0);
+    s_pickup_on = (pick != 0);
 }
 
 static void ui_save(void)
@@ -160,6 +164,7 @@ static void ui_save(void)
     nvs_set_u8(h, "learn", s_learn ? 1 : 0);
     nvs_set_u8(h, "rcue", (uint8_t)s_release_cue);
     nvs_set_u8(h, "pbar", s_pbar ? 1 : 0);
+    nvs_set_u8(h, "pick", s_pickup_on ? 1 : 0);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -465,9 +470,12 @@ void app_main(void)
                 } else if (s_setup_focus == 6) {
                     s_release_cue = (s_release_cue + 1) % AUDIO_CUE_COUNT;
                     audio_set_release_cue(s_release_cue);
-                } else {
+                } else if (s_setup_focus == 7) {
                     s_pbar = !s_pbar;
                     ESP_LOGI(TAG, "progress bar %s", s_pbar ? "ON" : "OFF");
+                } else {
+                    s_pickup_on = !s_pickup_on;
+                    ESP_LOGI(TAG, "pickup voice %s", s_pickup_on ? "ON" : "OFF");
                 }
                 ui_save();
                 ESP_LOGI(TAG, "setup: brightness=%d%% volume=%d%%", s_bl_pct, s_vol_pct);
@@ -515,7 +523,7 @@ void app_main(void)
                     ESP_LOGI(TAG, "calibration cancelled");
                 }
             } else if (s_screen == SCR_SETUP) {
-                s_setup_focus = (s_setup_focus + 1) % 8;
+                s_setup_focus = (s_setup_focus + 1) % 9;
                 ESP_LOGI(TAG, "setup focus %d", s_setup_focus);
                 dirty = true;
             }
@@ -628,7 +636,7 @@ void app_main(void)
                         s_beep_cnt++;
                         audio_tone_end();
                         audio_play_release_cue();
-                s_pickup_armed = true;
+                s_pickup_armed = s_pickup_on;
                 s_pickup_t0 = 0;
                         ESP_LOGI(TAG, "beeps: ev=0x%x pct=%d", (unsigned)beep_ev, shot_progress());
                     }
@@ -674,7 +682,7 @@ void app_main(void)
             }
 
             /* ---- play pickup voice: after release cue, screen-down for 2 s ---- */
-            if (s_screen == SCR_START && !s_paused && s_pickup_armed) {
+            if (s_screen == SCR_START && !s_paused && s_pickup_armed && s_pickup_on) {
                 if (!audio_busy() && s_imu_face_down) {
                     if (s_pickup_t0 == 0) {
                         s_pickup_t0 = now;
@@ -793,7 +801,7 @@ void app_main(void)
                 break;
             case SCR_SETUP:
                 if (dirty || now - menu_t0 > 500000) {
-                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, s_auto_fix, s_glide, s_learn, s_release_cue, s_pbar, pct);
+                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, s_auto_fix, s_glide, s_learn, s_release_cue, s_pbar, s_pickup_on, pct);
                     dirty = false;
                     menu_t0 = now;
                 }

@@ -108,6 +108,10 @@ extern const uint8_t sfx_meowv_start[]  asm("_binary_sfx_meowv_bin_start");
 extern const uint8_t sfx_meowv_end[]    asm("_binary_sfx_meowv_bin_end");
 extern const uint8_t sfx_pickup_start[] asm("_binary_sfx_pickup_bin_start");
 extern const uint8_t sfx_pickup_end[]   asm("_binary_sfx_pickup_bin_end");
+extern const uint8_t sfx_pickup2_start[] asm("_binary_sfx_pickup2_bin_start");
+extern const uint8_t sfx_pickup2_end[]   asm("_binary_sfx_pickup2_bin_end");
+extern const uint8_t sfx_pickup3_start[] asm("_binary_sfx_pickup3_bin_start");
+extern const uint8_t sfx_pickup3_end[]   asm("_binary_sfx_pickup3_bin_end");
 
 typedef struct { const uint8_t *s, *e; } sfx_t;
 static const sfx_t s_meows[] = {
@@ -299,7 +303,7 @@ static void beep_build(void)
 void audio_play_pickup(void)
 {
     if (!s_ok || !s_q) return;
-    int id = PICKUP_ID;
+    int id = PICKUP_ID + (int)(esp_random() % 3);   /* three variants, random */
     xQueueSend(s_q, &id, 0);
 }
 
@@ -394,9 +398,14 @@ void audio_play_release_cue(void)
 
 static void play_clip(int id)
 {
-    if (id == PICKUP_ID) {
-        play_samples((const int16_t *)sfx_pickup_start,
-                     (uint32_t)((sfx_pickup_end - sfx_pickup_start) / 2));
+    if (id >= PICKUP_ID && id < PICKUP_ID + 3) {
+        static const uint8_t *const s_start[3] = {
+            sfx_pickup_start, sfx_pickup2_start, sfx_pickup3_start };
+        static const uint8_t *const s_end[3] = {
+            sfx_pickup_end, sfx_pickup2_end, sfx_pickup3_end };
+        int k = id - PICKUP_ID;
+        play_samples((const int16_t *)s_start[k],
+                     (uint32_t)((s_end[k] - s_start[k]) / 2));
         return;
     }
     if (id == BEEP_ID) {
