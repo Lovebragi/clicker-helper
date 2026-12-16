@@ -30,7 +30,16 @@ bool audio_ready(void);
 bool audio_busy(void);
 /* 科幻滑音：进度 0~100 映射到音高，内部做平滑滑音 */
 void audio_play_beep(void);
-void audio_play_pickup(void);   /* "go pick arrows" voice */   /* 合成的"滴滴"提示音 */
+void audio_play_pickup(void);
+void audio_play_nock(void);   /* theme-aware nock voice */
+/* themes */
+enum {
+    AUDIO_THEME_DEFAULT = 0,
+    AUDIO_THEME_TEEMO,
+    AUDIO_THEME_COUNT
+};
+void audio_set_theme(int theme);
+int  audio_theme(void);   /* "go pick arrows" voice */   /* 合成的"滴滴"提示音 */
 
 /* release cue selection */
 enum {

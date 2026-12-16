@@ -30,4 +30,4 @@ void screen_calib(const cal_t *c, int batt_pct);
 void screen_color_test(void);
 /* focus: 0=亮度 1=音量 */
 void screen_setup(int focus, int bl_pct, int vol_pct, int off_sec,
-                  bool auto_fix, bool glide, bool learn, int cue, bool pbar, bool pickup, int batt_pct);
+                  bool auto_fix, bool glide, bool learn, int cue, bool pbar, bool pickup, int theme, int batt_pct);

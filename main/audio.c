@@ -112,6 +112,23 @@ extern const uint8_t sfx_pickup2_start[] asm("_binary_sfx_pickup2_bin_start");
 extern const uint8_t sfx_pickup2_end[]   asm("_binary_sfx_pickup2_bin_end");
 extern const uint8_t sfx_pickup3_start[] asm("_binary_sfx_pickup3_bin_start");
 extern const uint8_t sfx_pickup3_end[]   asm("_binary_sfx_pickup3_bin_end");
+extern const uint8_t sfx_tm_nock1_start[] asm("_binary_sfx_tm_nock1_bin_start");
+extern const uint8_t sfx_tm_nock1_end[]   asm("_binary_sfx_tm_nock1_bin_end");
+extern const uint8_t sfx_tm_nock2_start[] asm("_binary_sfx_tm_nock2_bin_start");
+extern const uint8_t sfx_tm_nock2_end[]   asm("_binary_sfx_tm_nock2_bin_end");
+extern const uint8_t sfx_tm_pickup1_start[] asm("_binary_sfx_tm_pickup1_bin_start");
+extern const uint8_t sfx_tm_pickup1_end[]   asm("_binary_sfx_tm_pickup1_bin_end");
+extern const uint8_t sfx_tm_pickup2_start[] asm("_binary_sfx_tm_pickup2_bin_start");
+extern const uint8_t sfx_tm_pickup2_end[]   asm("_binary_sfx_tm_pickup2_bin_end");
+extern const uint8_t sfx_tm_ratchet1_start[] asm("_binary_sfx_tm_ratchet1_bin_start");
+extern const uint8_t sfx_tm_ratchet1_end[]   asm("_binary_sfx_tm_ratchet1_bin_end");
+extern const uint8_t sfx_tm_ratchet2_start[] asm("_binary_sfx_tm_ratchet2_bin_start");
+extern const uint8_t sfx_tm_ratchet2_end[]   asm("_binary_sfx_tm_ratchet2_bin_end");
+extern const uint8_t sfx_tm_release1_start[] asm("_binary_sfx_tm_release1_bin_start");
+extern const uint8_t sfx_tm_release1_end[]   asm("_binary_sfx_tm_release1_bin_end");
+extern const uint8_t sfx_tm_release2_start[] asm("_binary_sfx_tm_release2_bin_start");
+extern const uint8_t sfx_tm_release2_end[]   asm("_binary_sfx_tm_release2_bin_end");
+
 
 typedef struct { const uint8_t *s, *e; } sfx_t;
 static const sfx_t s_meows[] = {
@@ -121,6 +138,27 @@ static const sfx_t s_meows[] = {
     { sfx_meowv_start, sfx_meowv_end },
 };
 #define MEOW_COUNT ((int)(sizeof(s_meows) / sizeof(s_meows[0])))
+
+/* ---- Teemo theme clips (final v2) ---- */
+static const sfx_t s_tm_nock[] = {
+    { sfx_tm_nock1_start, sfx_tm_nock1_end },
+    { sfx_tm_nock2_start, sfx_tm_nock2_end },
+};
+static const sfx_t s_tm_pickup[] = {
+    { sfx_tm_pickup1_start, sfx_tm_pickup1_end },
+    { sfx_tm_pickup2_start, sfx_tm_pickup2_end },
+};
+static const sfx_t s_tm_ratchet[] = {
+    { sfx_tm_ratchet1_start, sfx_tm_ratchet1_end },
+    { sfx_tm_ratchet2_start, sfx_tm_ratchet2_end },
+};
+static const sfx_t s_tm_release[] = {
+    { sfx_tm_release1_start, sfx_tm_release1_end },
+    { sfx_tm_release2_start, sfx_tm_release2_end },
+};
+#define TM_NOCK_ID    110
+#define TM_PICKUP_ID  112
+#define TM_RELEASE_ID 116
 
 static int s_release_cue = AUDIO_CUE_BEEP;
 
@@ -142,6 +180,10 @@ static uint32_t charge_samples(void)
 #define TONE_RATE    16000.0f
 
 static volatile bool s_tone_on;
+static volatile int s_theme = AUDIO_THEME_DEFAULT;
+static const int16_t *volatile s_tone_buf;
+static volatile uint32_t s_tone_len;
+static volatile uint32_t s_tone_pos;
 static volatile bool s_glide_on = true;   /* 棘轮开关 */
 static volatile int  s_tone_pct;
 
@@ -169,13 +211,14 @@ static void mix_task(void *arg)
 
     while (1) {
         bool ratchet = s_tone_on && s_glide_on;
-        if (!ratchet) {
+        bool theme_ratchet = ratchet && (s_theme == AUDIO_THEME_TEEMO);
+        if (!ratchet || theme_ratchet) {
             click_left = 0;
             click_acc = 0.0f;
         }
         s_tone_busy = ratchet;
 
-        if (ratchet) {
+        if (ratchet && !theme_ratchet) {
             float pct = (float)s_tone_pct;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
@@ -194,8 +237,10 @@ static void mix_task(void *arg)
         for (int i = 0; i < MIX_FRAMES; i++) {
             int32_t s = 0;
 
-            /* --- ratchet layer --- */
-            if (ratchet && click_left > 0) {
+            /* --- ratchet layer (Teemo: raw clip, no pitch change) --- */
+            if (theme_ratchet) {
+                if (s_tone_buf && s_tone_pos < s_tone_len) s += s_tone_buf[s_tone_pos++];
+            } else if (ratchet && click_left > 0) {
                 click_phase += click_f / TONE_RATE;
                 if (click_phase >= 1.0f) click_phase -= 1.0f;
                 float env = expf(-(200 - click_left) / (RATCHET_DECAY_MS * TONE_RATE / 1000.0f));
@@ -248,6 +293,15 @@ void audio_tone_begin(void)
     ESP_LOGI(TAG, "tone begin");
     audio_mix_start();
     s_tone_pct = 0;
+    if (s_theme == AUDIO_THEME_TEEMO) {
+        if (!s_tone_on) {
+            int k = (int)(esp_random() % 2);
+            const sfx_t *cl = &s_tm_ratchet[k];
+            s_tone_buf = (const int16_t *)cl->s;
+            s_tone_len = (uint32_t)((cl->e - cl->s) / 2);
+            s_tone_pos = 0;
+        }
+    }
     s_tone_on = true;
 }
 
@@ -303,8 +357,22 @@ static void beep_build(void)
 void audio_play_pickup(void)
 {
     if (!s_ok || !s_q) return;
-    int id = PICKUP_ID + (int)(esp_random() % 3);   /* three variants, random */
+    int id;
+    if (s_theme == AUDIO_THEME_TEEMO)
+        id = TM_PICKUP_ID + (int)(esp_random() % 2);
+    else
+        id = PICKUP_ID + (int)(esp_random() % 3);   /* three variants, random */
     xQueueSend(s_q, &id, 0);
+}
+
+void audio_play_nock(void)
+{
+    if (s_theme == AUDIO_THEME_TEEMO) {
+        int id = TM_NOCK_ID + (int)(esp_random() % 2);
+        audio_play(id);
+    } else {
+        audio_play(CLIP_ID_NOCK);
+    }
 }
 
 void audio_play_beep(void)
@@ -364,11 +432,25 @@ void audio_set_release_cue(int kind)
     ESP_LOGI(TAG, "release cue = %d", kind);
 }
 
+void audio_set_theme(int theme)
+{
+    if (theme < 0 || theme >= AUDIO_THEME_COUNT) theme = AUDIO_THEME_DEFAULT;
+    s_theme = theme;
+}
+
+int audio_theme(void) { return s_theme; }
+
 int audio_release_cue(void) { return s_release_cue; }
 
 void audio_play_release_cue(void)
 {
     if (!s_ok) return;
+    if (s_theme == AUDIO_THEME_TEEMO) {
+        if (s_release_cue == AUDIO_CUE_OFF) return;
+        int id = TM_RELEASE_ID + (int)(esp_random() % 2);
+        audio_play(id);
+        return;
+    }
     switch (s_release_cue) {
     case AUDIO_CUE_OFF:
         return;
@@ -398,6 +480,21 @@ void audio_play_release_cue(void)
 
 static void play_clip(int id)
 {
+    if (id >= TM_NOCK_ID && id < TM_NOCK_ID + 2) {
+        const sfx_t *cl = &s_tm_nock[id - TM_NOCK_ID];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
+    if (id >= TM_PICKUP_ID && id < TM_PICKUP_ID + 2) {
+        const sfx_t *cl = &s_tm_pickup[id - TM_PICKUP_ID];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
+    if (id >= TM_RELEASE_ID && id < TM_RELEASE_ID + 2) {
+        const sfx_t *cl = &s_tm_release[id - TM_RELEASE_ID];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
     if (id >= PICKUP_ID && id < PICKUP_ID + 3) {
         static const uint8_t *const s_start[3] = {
             sfx_pickup_start, sfx_pickup2_start, sfx_pickup3_start };

@@ -89,6 +89,7 @@ static bool s_learn = false;
 static int  s_release_cue = AUDIO_CUE_BEEP;
 static bool s_pbar = true;   /* Start page progress bar */
 static bool s_pickup_on = true;   /* 'go pick arrows' voice enable */  /* release cue selection */     /* 每箭在线修正标定 */
+static int  s_theme = AUDIO_THEME_DEFAULT;
 static bool s_color_test;        /* 颜色测试页 */
 static bool s_spk_on = true;     /* 功放当前是否打开 */
 static int  s_shot_cnt;           /* 本会话撒放次数 */
@@ -129,6 +130,7 @@ static void ui_load(void)
     uint8_t rcue = AUDIO_CUE_BEEP;
     uint8_t pbar = 1;
     uint8_t pick = 1;
+    uint8_t theme = 0;
     if (nvs_open("ui", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "bl", &bl);
         nvs_get_u8(h, "vol", &vol);
@@ -139,6 +141,7 @@ static void ui_load(void)
         nvs_get_u8(h, "rcue", &rcue);
         nvs_get_u8(h, "pbar", &pbar);
         nvs_get_u8(h, "pick", &pick);
+        nvs_get_u8(h, "theme", &theme);
         nvs_close(h);
     }
     s_bl_pct = (bl >= 20 && bl <= 100) ? bl : 100;
@@ -150,6 +153,7 @@ static void ui_load(void)
     s_release_cue = (rcue < AUDIO_CUE_COUNT) ? (int)rcue : AUDIO_CUE_BEEP;
     s_pbar = (pbar != 0);
     s_pickup_on = (pick != 0);
+    s_theme = (theme < AUDIO_THEME_COUNT) ? (int)theme : AUDIO_THEME_DEFAULT;
 }
 
 static void ui_save(void)
@@ -165,6 +169,7 @@ static void ui_save(void)
     nvs_set_u8(h, "rcue", (uint8_t)s_release_cue);
     nvs_set_u8(h, "pbar", s_pbar ? 1 : 0);
     nvs_set_u8(h, "pick", s_pickup_on ? 1 : 0);
+    nvs_set_u8(h, "theme", (uint8_t)s_theme);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -347,6 +352,7 @@ void app_main(void)
     shot_set_learn(s_learn);
     audio_set_glide(s_glide);
     audio_set_release_cue(s_release_cue);
+    audio_set_theme(s_theme);
     if (lcd_ok) lcd_set_backlight(s_bl_pct);
 
     /* 先把开机画面画出来：欢迎语音要播 2~3 秒，别让屏幕黑着 */
@@ -473,9 +479,13 @@ void app_main(void)
                 } else if (s_setup_focus == 7) {
                     s_pbar = !s_pbar;
                     ESP_LOGI(TAG, "progress bar %s", s_pbar ? "ON" : "OFF");
-                } else {
+                } else if (s_setup_focus == 8) {
                     s_pickup_on = !s_pickup_on;
                     ESP_LOGI(TAG, "pickup voice %s", s_pickup_on ? "ON" : "OFF");
+                } else {
+                    s_theme = (s_theme + 1) % AUDIO_THEME_COUNT;
+                    audio_set_theme(s_theme);
+                    ESP_LOGI(TAG, "theme %d", s_theme);
                 }
                 ui_save();
                 ESP_LOGI(TAG, "setup: brightness=%d%% volume=%d%%", s_bl_pct, s_vol_pct);
@@ -523,7 +533,7 @@ void app_main(void)
                     ESP_LOGI(TAG, "calibration cancelled");
                 }
             } else if (s_screen == SCR_SETUP) {
-                s_setup_focus = (s_setup_focus + 1) % 9;
+                s_setup_focus = (s_setup_focus + 1) % 10;
                 ESP_LOGI(TAG, "setup focus %d", s_setup_focus);
                 dirty = true;
             }
@@ -620,7 +630,7 @@ void app_main(void)
                 if (s_screen == SCR_START && !s_paused) {
                     if (s_learn) trace_add(s_view.delta, now / 1000);
                     uint32_t sev = shot_feed(s_view.delta, now / 1000, cal_span(), (int)s_imu_tilt);
-                    if (sev & SHOT_EV_NOCK)    audio_play(CLIP_ID_NOCK);
+                    if (sev & SHOT_EV_NOCK)    audio_play_nock();
                     /* 百分比改成连续滑音：音高跟着进度走，越接近 100% 越高 */
                     if ((sev & (SHOT_EV_GLIDE | SHOT_EV_CONTACT)) && shot_bow_up()) audio_tone_begin();
                     if (s_learn && (sev & SHOT_EV_CONTACT) && !trace_active())
@@ -801,7 +811,7 @@ void app_main(void)
                 break;
             case SCR_SETUP:
                 if (dirty || now - menu_t0 > 500000) {
-                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, s_auto_fix, s_glide, s_learn, s_release_cue, s_pbar, s_pickup_on, pct);
+                    screen_setup(s_setup_focus, s_bl_pct, s_vol_pct, s_off_sec, s_auto_fix, s_glide, s_learn, s_release_cue, s_pbar, s_pickup_on, s_theme, pct);
                     dirty = false;
                     menu_t0 = now;
                 }
