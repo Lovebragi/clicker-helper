@@ -219,11 +219,13 @@ python arm_curve.py --png out.png   # 不开窗，只出图
 
 ### 存储
 
-分区表改成了自定义（[`partitions.csv`](partitions.csv)），多出一个 **1 MB 的 `cal` 分区**：
+分区表为自定义（[`partitions.csv`](partitions.csv)）：
 
 ```
-nvs 0x9000/24K | phy_init 0xf000/4K | factory 0x10000/2M | cal 0x210000/1M
+nvs 0x9000/24K | phy_init 0xf000/4K | factory 0x10000/3M | cal 0x310000/2M | shotlog 0x510000/512K | trace 0x590000/2M
 ```
+
+（v0.3.3 起 factory 从 2 MB 增到 3 MB，cal/shotlog/trace 整体后移 1 MB；从旧布局升级需要先备份后还原这三个数据分区。）
 
 - 每条记录 = 一次标定（3 箭）：**HX711 响片曲线 + BMI270 六轴**
   - HX：每箭最多 400 点（10 SPS × 40 s），`int32 delta` + `uint16 dt_ms`

@@ -142,6 +142,8 @@ extern const uint8_t sfx_ck_ratchet2_start[] asm("_binary_sfx_ck_ratchet2_bin_st
 extern const uint8_t sfx_ck_ratchet2_end[]   asm("_binary_sfx_ck_ratchet2_bin_end");
 extern const uint8_t sfx_ck_ratchet3_start[] asm("_binary_sfx_ck_ratchet3_bin_start");
 extern const uint8_t sfx_ck_ratchet3_end[]   asm("_binary_sfx_ck_ratchet3_bin_end");
+extern const uint8_t sfx_ck_relax_start[]   asm("_binary_sfx_ck_relax_bin_start");
+extern const uint8_t sfx_ck_relax_end[]     asm("_binary_sfx_ck_relax_bin_end");
 
 
 
@@ -191,9 +193,13 @@ static const sfx_t s_ck_ratchet[] = {
     { sfx_ck_ratchet2_start, sfx_ck_ratchet2_end },  /* coarse #6 */
     { sfx_ck_ratchet3_start, sfx_ck_ratchet3_end },  /* coarse #8 */
 };
+static const sfx_t s_ck_relax[] = {
+    { sfx_ck_relax_start, sfx_ck_relax_end },        /* coarse #4 */
+};
 #define CK_NOCK_ID    120
 #define CK_PICKUP_ID  122
 #define CK_WELCOME_ID 123
+#define CK_RELAX_ID   124
 #define TM_NOCK_ID    110
 #define TM_PICKUP_ID  112
 #define TM_RELEASE_ID 116
@@ -406,7 +412,9 @@ void audio_play_pickup(void)
 
 void audio_play_relax(void)
 {
-    if (s_theme == AUDIO_THEME_TEEMO) {
+    if (s_theme == AUDIO_THEME_CORKI) {
+        audio_play(CK_RELAX_ID);
+    } else if (s_theme == AUDIO_THEME_TEEMO) {
         audio_play(TM_RELAX_ID);
     } else {
         audio_play(CLIP_ID_RELAX);
@@ -553,6 +561,11 @@ static void play_clip(int id)
     }
     if (id == CK_WELCOME_ID) {
         const sfx_t *cl = &s_ck_welcome[0];
+        play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
+        return;
+    }
+    if (id == CK_RELAX_ID) {
+        const sfx_t *cl = &s_ck_relax[0];
         play_samples((const int16_t *)cl->s, (uint32_t)((cl->e - cl->s) / 2));
         return;
     }

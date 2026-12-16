@@ -1,10 +1,8 @@
-# StickS3 标定记录专用分区表
-# 比默认表多了一个 2 MB 的 cal 分区，用来存最多 10 次标定的原始曲线（每次约 7.3 KB）
-#
+# StickS3 partition table (v0.3.3: factory 3 MB; cal/shotlog/trace moved +0x100000)
 # Name,     Type, SubType, Offset,   Size,     Flags
 nvs,        data, nvs,     0x9000,   0x6000,
 phy_init,   data, phy,     0xf000,   0x1000,
-factory,    app,  factory, 0x10000,  0x200000,
-cal,        data, spiffs,  0x210000, 0x200000,
-shotlog,    data, spiffs,  0x410000, 0x80000,
-trace,      data, spiffs,  0x490000, 0x200000,
+factory,    app,  factory, 0x10000,  0x300000,
+cal,        data, spiffs,  0x310000, 0x200000,
+shotlog,    data, spiffs,  0x510000, 0x80000,
+trace,      data, spiffs,  0x590000, 0x200000,
