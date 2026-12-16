@@ -77,6 +77,9 @@ static int32_t s_prev_delta;
 static int32_t s_zero_track;   /* 静息基准（跟踪 raw 最小值） */
 static int s_idle_cnt;
 static volatile float s_imu_tilt;
+static volatile bool  s_imu_face_down;   /* screen faces down, within 15 deg of horizontal */
+static bool     s_pickup_armed;   /* after a shot, waiting to play pick-arrows */
+static int64_t  s_pickup_t0;      /* when the face-down condition started */
 static bool s_beep_fired;   /* 这一箭是否已经响过滴滴 */
 static bool s_paused;       /* Start 页暂停中 */
 static bool s_auto_fix = true;   /* Start 页自动修正 */
@@ -189,6 +192,8 @@ static void imu_task(void *arg)
                 if (c < 0) c = -c;               /* 正倒不管，只看与垂线夹角 */
                 if (c > 1.0f) c = 1.0f;
                 s_imu_tilt = acosf(c) * 57.29578f;
+                /* screen normal = Z (negated): flat screen-up az=-1g, screen-down az=+1g */
+                s_imu_face_down = (az / n) > 0.966f;
             }
         }
         /* 标定记录时 100 Hz，平时 25 Hz 省电 */
@@ -473,6 +478,8 @@ void app_main(void)
                 if (s_paused) {
                     audio_stop();
                     shot_reset();
+                    s_pickup_armed = false;
+                    s_pickup_t0 = 0;
                     ESP_LOGI(TAG, "paused");
                 } else {
                     shot_reset();
@@ -619,6 +626,8 @@ void app_main(void)
                         s_beep_cnt++;
                         audio_tone_end();
                         audio_play_release_cue();
+                s_pickup_armed = true;
+                s_pickup_t0 = 0;
                         ESP_LOGI(TAG, "beeps: ev=0x%x pct=%d", (unsigned)beep_ev, shot_progress());
                     }
                     if (sev & SHOT_EV_DONE) {
@@ -652,6 +661,24 @@ void app_main(void)
             }
 
             /* 每个样本一行：PC 端实时窗口用（10 Hz） */
+            /* ---- play pickup voice: after release cue, screen-down for 2 s ---- */
+            if (s_screen == SCR_START && !s_paused && s_pickup_armed) {
+                if (!audio_busy() && s_imu_face_down) {
+                    if (s_pickup_t0 == 0) {
+                        s_pickup_t0 = now;
+                    } else if (now - s_pickup_t0 > 2000000) {
+                        ESP_LOGI(TAG, "bow on stand -> play pickup voice");
+                        audio_play_pickup();
+                        s_pickup_armed = false;
+                        s_pickup_t0 = 0;
+                    }
+                } else {
+                    s_pickup_t0 = 0;
+                }
+            } else {
+                s_pickup_t0 = 0;
+            }
+
             printf("CSV,%lld,%d,%ld,%ld,%ld,%ld,%lu,page=%d,bat=%d,pct=%d\n", (long long)(now / 1000),
                    s_view.ok ? 1 : 0, (long)s_view.raw, (long)s_view.delta, (long)s_view.peak,
                    (long)s_view.zero, (unsigned long)s_view.sps, (int)s_screen, s_bat_mv,

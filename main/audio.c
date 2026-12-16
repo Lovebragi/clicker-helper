@@ -106,6 +106,8 @@ extern const uint8_t sfx_meow8_start[]  asm("_binary_sfx_meow8_bin_start");
 extern const uint8_t sfx_meow8_end[]    asm("_binary_sfx_meow8_bin_end");
 extern const uint8_t sfx_meowv_start[]  asm("_binary_sfx_meowv_bin_start");
 extern const uint8_t sfx_meowv_end[]    asm("_binary_sfx_meowv_bin_end");
+extern const uint8_t sfx_pickup_start[] asm("_binary_sfx_pickup_bin_start");
+extern const uint8_t sfx_pickup_end[]   asm("_binary_sfx_pickup_bin_end");
 
 typedef struct { const uint8_t *s, *e; } sfx_t;
 static const sfx_t s_meows[] = {
@@ -261,6 +263,7 @@ void audio_tone_end(void)
 
 /* ---------------- 合成的"滴滴"提示音（代替素材里的 1.2 s） ---------------- */
 #define BEEP_ID 100
+#define PICKUP_ID 101
 static int16_t *s_beep;
 static uint32_t s_beep_n;
 
@@ -291,6 +294,13 @@ static void beep_build(void)
             s_beep[base + i] = (int16_t)s;
         }
     }
+}
+
+void audio_play_pickup(void)
+{
+    if (!s_ok || !s_q) return;
+    int id = PICKUP_ID;
+    xQueueSend(s_q, &id, 0);
 }
 
 void audio_play_beep(void)
@@ -384,6 +394,11 @@ void audio_play_release_cue(void)
 
 static void play_clip(int id)
 {
+    if (id == PICKUP_ID) {
+        play_samples((const int16_t *)sfx_pickup_start,
+                     (uint32_t)((sfx_pickup_end - sfx_pickup_start) / 2));
+        return;
+    }
     if (id == BEEP_ID) {
         if (s_beep && s_beep_n) play_samples(s_beep, s_beep_n);
         return;
