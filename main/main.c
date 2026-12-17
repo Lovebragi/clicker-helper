@@ -701,7 +701,7 @@ void app_main(void)
                 if (!audio_busy() && s_imu_face_down) {
                     if (s_pickup_t0 == 0) {
                         s_pickup_t0 = now;
-                    } else if (now - s_pickup_t0 > 2000000) {
+                    } else if (now - s_pickup_t0 > 1500000) {   /* face-down hold: 1.5 s */
                         ESP_LOGI(TAG, "bow on stand -> play pickup voice");
                         audio_play_pickup();
                         s_pickup_armed = false;
