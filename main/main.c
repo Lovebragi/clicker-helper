@@ -663,7 +663,12 @@ void app_main(void)
                         r.e_level = shot_e_level();
                         r.pct_rel = (int16_t)shot_progress();
                         r.pct_max = (int16_t)shot_progress_max();
-                        r.dur_ms  = (uint16_t)(now / 1000 - shot_bow_start_ms() / 1000);
+                        {
+                            int64_t dur = now / 1000 - shot_bow_start_ms();
+                            if (dur < 0) dur = 0;
+                            if (dur > 65535) dur = 65535;
+                            r.dur_ms = (uint16_t)dur;
+                        }
                         r.u_level = shot_hold_tilt();   /* 该字段现在存的是保持阶段倾角 */
                         r.rest    = shot_nock_level();
                         r.span_used = cal_span();
