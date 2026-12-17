@@ -427,6 +427,17 @@ void app_main(void)
 #endif
 
         /* ---- 按键 ---- */
+        /* ---- screen-off wake: any key only lights the screen; swallow this key press ---- */
+        if (s_screen_off && ev != 0) {
+            lcd_panel_on(true);
+            lcd_set_backlight(s_bl_pct);
+            s_screen_off = false;
+            s_idle_cnt = 0;
+            dirty = true;
+            ESP_LOGI(TAG, "wake: screen on (key swallowed)");
+            ev = 0;
+        }
+
         if (ev & EV_K1_DOUBLE) {
             if (s_screen == SCR_CALIB && cal_shots_done() >= 2 &&
                 cal_get()->state != CAL_ALL_DONE) {
