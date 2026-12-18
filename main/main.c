@@ -297,6 +297,7 @@ static void enter_autooff(void)
     lcd_panel_on(false);
     s_idle_cnt = 0;
     s_screen_off = true;
+    power_set_status_led(false);
 
     audio_deactivate();
     ble_suspend();
@@ -322,6 +323,7 @@ static void leave_autooff(void)
     s_idle_cnt = 0;
     lcd_panel_on(true);
     lcd_set_backlight(s_bl_pct);
+    power_set_status_led(true);
     ble_resume();
     hx711_power(true);
     ESP_LOGI(TAG, "autooff: HX711 power-up");
@@ -398,6 +400,7 @@ void app_main(void)
     /* 电源：Grove 5V + L3B，内部等 500 ms */
     bool pwr_ok = bus ? power_init(bus) : false;
     if (!pwr_ok) ESP_LOGW(TAG, "PMIC init incomplete: Grove 5V / L3B may be off");
+    power_set_status_led(true);       /* screen is on at boot */
 
     bool lcd_ok = lcd_init();
     if (!lcd_ok) ESP_LOGE(TAG, "LCD init failed (headless mode)");
@@ -690,7 +693,14 @@ if (audio_ok) {
             }
         }
         /* boot welcome once, then codec+amp only while Start is active */
-        sync_audio_state(now);
+        {
+            bool boot_was = s_boot_audio;
+            sync_audio_state(now);
+            if (boot_was && !s_boot_audio) {
+                dirty = true;
+                ESP_LOGI(TAG, "boot audio finished -> show home screen");
+            }
+        }
 
         /* HX711 诊断：连续 2 秒没有采样就报 DAT 电平 */
         {
@@ -908,8 +918,8 @@ if (audio_ok) {
             enter_autooff();
         }
 
-        /* ---- 画屏 ---- */
-        if (lcd_ok && !s_screen_off) {
+        /* ---- 画屏（开机欢迎语播放/排空期间保留 splash）---- */
+        if (lcd_ok && !s_screen_off && !s_boot_audio) {
             int pct = power_batt_percent(s_bat_mv);
             switch (s_screen) {
             case SCR_START:

@@ -143,6 +143,14 @@ void power_set_5v_boost(bool on)
     ESP_LOGI(TAG, "5V boost -> %s", on ? "ON" : "OFF");
 }
 
+bool power_set_status_led(bool on)
+{
+    /* bit4: LED_EN_PP -> Q3 gate -> green STATUS_LED (fixed 1k, no dimming). */
+    bool ok = pmic_update(0x06, on ? 0x10 : 0x00, on ? 0x00 : 0x10);
+    if (ok) ESP_LOGI(TAG, "status LED -> %s", on ? "ON" : "OFF");
+    return ok;
+}
+
 void power_set_usb_state(bool on)
 {
     if (on == s_usb_present) return;

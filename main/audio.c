@@ -61,6 +61,10 @@ static TaskHandle_t s_mix_task_h;
 static volatile bool s_abort;     /* 新提示音抢占正在播的 */
 static volatile int s_playing;
 static int s_vol = 90;
+static int64_t s_clip_end_us;      /* when the last clip finished being queued to I2S */
+
+/* 12 x 512 DMA frames @16 kHz = 384 ms; keep the link alive long enough to play the tail. */
+#define AUDIO_DMA_DRAIN_US 450000
 
 /* 音量 0~100 */
 #define AUDIO_VOLUME 85
@@ -500,6 +504,7 @@ static void play_samples(const int16_t *data, uint32_t n)
         while (s_clip_run) vTaskDelay(pdMS_TO_TICKS(5));
     }
 
+    s_clip_end_us = esp_timer_get_time();
     s_clip_run = false;
     s_clip_busy = false;
     s_busy = s_tone_busy;
@@ -806,7 +811,14 @@ bool audio_init(i2c_master_bus_handle_t bus)
 }
 
 bool audio_ready(void) { return s_ok; }
-bool audio_busy(void) { return s_clip_busy || s_tone_busy; }
+bool audio_busy(void)
+{
+    if (s_clip_busy || s_tone_busy) return true;
+    /* Last queued samples can still be sitting in the I2S DMA queue. */
+    if (s_clip_end_us > 0 &&
+        esp_timer_get_time() - s_clip_end_us < AUDIO_DMA_DRAIN_US) return true;
+    return false;
+}
 bool audio_is_active(void) { return s_active; }
 
 void audio_activate(void)
@@ -830,14 +842,23 @@ void audio_activate(void)
 void audio_deactivate(void)
 {
     if (!s_active) return;
+    bool had_clip = s_clip_run || s_clip_busy;
     s_ok = false;
     audio_stop();
-    if (s_clip_run || s_clip_busy) {
+    if (had_clip) {
         s_abort = true;
         for (int i = 0; i < 1000 && (s_clip_run || s_clip_busy); i++) {
             vTaskDelay(pdMS_TO_TICKS(2));
         }
         s_abort = false;
+    }
+    if (!had_clip && s_clip_end_us > 0) {
+        int64_t elapsed = esp_timer_get_time() - s_clip_end_us;
+        if (elapsed < AUDIO_DMA_DRAIN_US) {
+            int drain_ms = (int)((AUDIO_DMA_DRAIN_US - elapsed + 999) / 1000);
+            ESP_LOGI(TAG, "audio drain %d ms before off", drain_ms);
+            vTaskDelay(pdMS_TO_TICKS(drain_ms));
+        }
     }
     s_active = false;
     codec_suspend();
