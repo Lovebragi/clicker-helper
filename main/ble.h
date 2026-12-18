@@ -23,3 +23,6 @@
 bool ble_init(void);          /* start NimBLE + advertising; false if BT not compiled in */
 bool ble_connected(void);
 int  ble_mtu(void);
+/* Stop the NimBLE host + controller (radio off) for autooff; resume restarts + advertises. */
+bool ble_suspend(void);
+bool ble_resume(void);

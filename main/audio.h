@@ -28,6 +28,10 @@ enum {
 bool audio_init(i2c_master_bus_handle_t bus);
 bool audio_ready(void);
 bool audio_busy(void);
+bool audio_is_active(void);
+/* Codec + I2S + amp on/off; autooff and non-Start pages keep them off. */
+void audio_activate(void);
+void audio_deactivate(void);
 /* 科幻滑音：进度 0~100 映射到音高，内部做平滑滑音 */
 void audio_play_beep(void);
 void audio_play_pickup(void);

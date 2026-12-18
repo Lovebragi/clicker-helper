@@ -49,6 +49,9 @@ static int codec_rd(uint8_t reg)
 
 static QueueHandle_t s_q;
 static bool s_ok;
+static bool s_inited;
+static volatile bool s_active;
+static volatile bool s_link_on;
 static volatile bool s_busy;        /* 兼容旧引用：任一路在播 */
 static volatile bool s_clip_busy;   /* play_samples（语音/滴滴）在播 */
 static SemaphoreHandle_t s_i2s_mtx;   /* 串行化 I2S 写入 */
@@ -67,7 +70,12 @@ static int s_vol = 90;
 static bool write_pcm(const void *buf, size_t bytes)
 {
     if (!s_tx) return false;
+    if (!s_link_on) return true;   /* link off: silently skip */
     if (s_i2s_mtx && xSemaphoreTake(s_i2s_mtx, pdMS_TO_TICKS(300)) != pdTRUE) return false;
+    if (!s_link_on) {
+        if (s_i2s_mtx) xSemaphoreGive(s_i2s_mtx);
+        return true;
+    }
     size_t written = 0;
     int64_t t0 = esp_timer_get_time();
     esp_err_t e = i2s_channel_write(s_tx, buf, bytes, &written, pdMS_TO_TICKS(60));
@@ -250,6 +258,11 @@ static void mix_task(void *arg)
     int   click_left = 0;
 
     while (1) {
+        if (!s_active) {
+            s_tone_busy = false;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
         bool ratchet = s_tone_on && s_glide_on;
         bool theme_ratchet = ratchet && (s_theme == AUDIO_THEME_TEEMO || s_theme == AUDIO_THEME_CORKI);
         if (!ratchet || theme_ratchet) {
@@ -652,6 +665,49 @@ static void audio_task(void *arg)
     }
 }
 
+static bool codec_init_regs(void)
+{
+    static const uint8_t k_init[][2] = {
+        {0x00, 0x80},   /* RESET / CSM power on */
+        {0x01, 0xB5},   /* CLOCK_MANAGER / MCLK = BCLK */
+        {0x02, 0x18},   /* CLOCK_MANAGER / MULT_PRE = 3 */
+        {0x03, 0x10},   /* CLOCK_MANAGER */
+        {0x09, 0x0C},   /* SDP_IN: I2S, 16 bit */
+        {0x0A, 0x0C},   /* SDP_OUT: I2S, 16 bit */
+        {0x0C, 0x00},
+        {0x0D, 0x01},   /* SYSTEM / power up analog */
+        {0x0E, 0x02},
+        {0x12, 0x00},   /* SYSTEM / power-up DAC */
+        {0x13, 0x10},   /* SYSTEM / enable output to HP drive */
+        {0x14, 0x1A},
+        {0x17, 0xBF},
+        {0x1C, 0x6A},
+        {0x32, 0xBF},   /* DAC volume = 0 dB */
+        {0x37, 0x08},   /* bypass DAC equalizer */
+    };
+    int failed = 0;
+    for (int i = 0; i < (int)(sizeof(k_init) / sizeof(k_init[0])); i++) {
+        if (!codec_wr(k_init[i][0], k_init[i][1])) failed++;
+    }
+    ESP_LOGI(TAG, "ES8311 init regs (failed=%d)", failed);
+    return failed == 0;
+}
+
+/* Same sequence as esp_codec_dev es8311_suspend(): mute, power down, clock-gate. */
+static void codec_suspend(void)
+{
+    static const uint8_t k_sleep[][2] = {
+        {0x32, 0x00}, {0x17, 0x00}, {0x0E, 0xFF}, {0x12, 0x02},
+        {0x14, 0x00}, {0x0D, 0xFA}, {0x15, 0x00}, {0x02, 0x10},
+        {0x00, 0x00}, {0x00, 0x1F}, {0x01, 0x30}, {0x01, 0x00},
+        {0x45, 0x00}, {0x0D, 0xFC}, {0x02, 0x00},
+    };
+    for (int i = 0; i < (int)(sizeof(k_sleep) / sizeof(k_sleep[0])); i++) {
+        codec_wr(k_sleep[i][0], k_sleep[i][1]);
+    }
+    ESP_LOGI(TAG, "ES8311 suspended");
+}
+
 bool audio_init(i2c_master_bus_handle_t bus)
 {
     s_ok = false;
@@ -714,30 +770,7 @@ bool audio_init(i2c_master_bus_handle_t bus)
         return false;
     }
 
-    static const uint8_t k_init[][2] = {
-        {0x00, 0x80},   /* RESET / CSM power on */
-        {0x01, 0xB5},   /* CLOCK_MANAGER / MCLK = BCLK */
-        {0x02, 0x18},   /* CLOCK_MANAGER / MULT_PRE = 3 */
-        {0x03, 0x10},   /* CLOCK_MANAGER */
-        {0x09, 0x0C},   /* SDP_IN: I2S, 16 bit  ← 关键 */
-        {0x0A, 0x0C},   /* SDP_OUT: I2S, 16 bit ← 关键 */
-        {0x0C, 0x00},
-        {0x0D, 0x01},   /* SYSTEM / power up analog */
-        {0x0E, 0x02},
-        {0x12, 0x00},   /* SYSTEM / power-up DAC */
-        {0x13, 0x10},   /* SYSTEM / enable output to HP drive */
-        {0x14, 0x1A},
-        {0x17, 0xBF},
-        {0x1C, 0x6A},
-        {0x32, 0xBF},   /* DAC volume = 0 dB（后面按设置再写） */
-        {0x37, 0x08},   /* bypass DAC equalizer */
-    };
-    int failed = 0;
-    for (int i = 0; i < (int)(sizeof(k_init) / sizeof(k_init[0])); i++) {
-        if (!codec_wr(k_init[i][0], k_init[i][1])) failed++;
-    }
-    ESP_LOGI(TAG, "ES8311 configured directly (failed=%d), regs 00=%d 01=%d 02=%d 32=%d",
-             failed, codec_rd(0x00), codec_rd(0x01), codec_rd(0x02), codec_rd(0x32));
+    codec_init_regs();
 
     ESP_LOGI(TAG, "init step: beep_build");
     beep_build();
@@ -763,6 +796,9 @@ bool audio_init(i2c_master_bus_handle_t bus)
         ESP_LOGI(TAG, "ES8311 regs: %s", line);
     }
     s_ok = true;
+    s_inited = true;
+    s_active = true;
+    s_link_on = true;
     power_spk_level(true);          /* 功放常开（I2C 只在初始化阶段做） */
     audio_set_volume(s_vol);
     ESP_LOGI(TAG, "ES8311 ready: %d Hz mono, vol %d, %d clips", CLIP_RATE, AUDIO_VOLUME, CLIP_COUNT);
@@ -771,6 +807,47 @@ bool audio_init(i2c_master_bus_handle_t bus)
 
 bool audio_ready(void) { return s_ok; }
 bool audio_busy(void) { return s_clip_busy || s_tone_busy; }
+bool audio_is_active(void) { return s_active; }
+
+void audio_activate(void)
+{
+    if (!s_inited || s_active || !s_tx) return;
+    esp_err_t e = i2s_channel_enable(s_tx);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "i2s enable failed: %s", esp_err_to_name(e));
+        return;
+    }
+    s_link_on = true;
+    s_abort = false;
+    codec_init_regs();
+    s_ok = true;
+    audio_set_volume(s_vol);
+    s_active = true;
+    power_spk_enable(true);
+    ESP_LOGI(TAG, "audio on (codec+amp)");
+}
+
+void audio_deactivate(void)
+{
+    if (!s_active) return;
+    s_ok = false;
+    audio_stop();
+    if (s_clip_run || s_clip_busy) {
+        s_abort = true;
+        for (int i = 0; i < 1000 && (s_clip_run || s_clip_busy); i++) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+        s_abort = false;
+    }
+    s_active = false;
+    codec_suspend();
+    if (s_i2s_mtx) xSemaphoreTake(s_i2s_mtx, portMAX_DELAY);
+    s_link_on = false;
+    if (s_tx) i2s_channel_disable(s_tx);
+    if (s_i2s_mtx) xSemaphoreGive(s_i2s_mtx);
+    power_spk_enable(false);
+    ESP_LOGI(TAG, "audio off");
+}
 
 void audio_play(int clip_id)
 {
@@ -784,7 +861,6 @@ void audio_play(int clip_id)
 void audio_diag_boot(void)
 {
     if (!s_ok) return;
-    power_spk_level(true);
     audio_set_volume(s_vol);      /* 用用户设置里保存的音量 */
     ESP_LOGI(TAG, "boot audio: welcome, vol=%d%%", s_vol);
     audio_play_welcome();

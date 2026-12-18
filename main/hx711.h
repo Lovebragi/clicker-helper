@@ -9,6 +9,9 @@
 
 void hx711_begin(int pin_dt, int pin_sck);
 
+/* Power down / wake the HX711 (PD_SCK high >60 us = off, low = on). */
+void hx711_power(bool on);
+
 /* 数据就绪（DAT 拉低）返回 true，此时一次读取约 100 us */
 bool hx711_ready(void);
 

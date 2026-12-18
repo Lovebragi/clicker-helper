@@ -31,7 +31,6 @@
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "esp_pm.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
 
@@ -79,8 +78,14 @@ static int s_idle_cnt;
 static volatile float s_imu_tilt;
 static volatile bool  s_imu_face_down;
 static volatile float s_imu_z;            /* az/n: +1 = screen faces down */   /* screen faces down, within 15 deg of horizontal */
+static volatile float s_imu_ax, s_imu_ay, s_imu_az;   /* latest accel (negated axes) for rotation wake */
+static float s_sleep_gx, s_sleep_gy, s_sleep_gz;
+static bool  s_sleep_g_valid;
 static bool     s_pickup_armed;   /* after a shot, waiting to play pick-arrows */
 static int64_t  s_pickup_t0;      /* when the face-down condition started */
+static bool     s_pickup_voice_pending;
+static bool     s_pickup_voice_seen;
+static int64_t  s_pickup_voice_t0;
 static bool s_beep_fired;   /* 这一箭是否已经响过滴滴 */
 static bool s_paused;       /* Start 页暂停中 */
 static bool s_auto_fix = true;   /* Start 页自动修正 */
@@ -91,11 +96,15 @@ static bool s_pbar = true;   /* Start page progress bar */
 static bool s_pickup_on = true;   /* 'go pick arrows' voice enable */  /* release cue selection */     /* 每箭在线修正标定 */
 static int  s_theme = AUDIO_THEME_DEFAULT;
 static bool s_color_test;        /* 颜色测试页 */
-static bool s_spk_on = true;     /* 功放当前是否打开 */
 static int  s_shot_cnt;           /* 本会话撒放次数 */
 static int  s_beep_cnt;           /* beep count this session */
 static int  s_clk_min = -1;      /* last drawn minute (menu clock refresh) */
-static int64_t s_spk_idle_t;     /* 播音结束的时刻（0=正在播/无）*/   /* 设备 X 轴与重力夹角（度） */
+static bool    s_boot_audio;      /* one-off boot welcome keeps audio alive */
+static int64_t s_boot_audio_t0;
+static bool    s_boot_audio_seen;
+static bool    s_hx_ok;
+static int     s_retare_n;
+static int64_t s_retare_sum;
 static int32_t s_scale = HX_SCALE_DEFAULT;
 
 #if DEMO_AUTO_NAV
@@ -197,6 +206,9 @@ static void imu_task(void *arg)
 
             /* 倾角：设备 X 轴与重力方向的夹角（倒立安装时举弓 ≈ 180°→取 0°） */
             float ax = (float)s.ax, ay = (float)s.ay, az = (float)s.az;
+            s_imu_ax = ax;
+            s_imu_ay = ay;
+            s_imu_az = az;
             float n = sqrtf(ax * ax + ay * ay + az * az);
             if (n > 1.0f) {
                 float c = ax / n;
@@ -232,6 +244,116 @@ static bool hx_tare(int32_t *zero_out)
     *zero_out = (int32_t)(sum / n);
     ESP_LOGI(TAG, "HX711 tare=%ld (%d samples)", (long)*zero_out, n);
     return true;
+}
+
+/* ---------------- autooff / audio state helpers ---------------- */
+
+static bool gravity_norm(float *x, float *y, float *z)
+{
+    float ax = s_imu_ax, ay = s_imu_ay, az = s_imu_az;
+    float n = sqrtf(ax * ax + ay * ay + az * az);
+    if (n < 1000.0f) return false;
+    *x = ax / n;
+    *y = ay / n;
+    *z = az / n;
+    return true;
+}
+
+static bool imu_rotated_since_sleep(void)
+{
+    if (!s_sleep_g_valid) return false;
+    float x, y, z;
+    if (!gravity_norm(&x, &y, &z)) return false;
+    float dot = x * s_sleep_gx + y * s_sleep_gy + z * s_sleep_gz;
+    return dot < 0.8660254f;      /* angle > 30 deg */
+}
+
+static void enter_autooff(void)
+{
+    if (s_screen_off) return;
+    ESP_LOGI(TAG, "autooff: enter");
+
+    if (trace_active()) {
+        trace_end(shot_progress_max(), s_beep_fired ? 1 : 0, (int)s_imu_tilt,
+                  esp_timer_get_time() / 1000);
+    }
+    float x, y, z;
+    if (gravity_norm(&x, &y, &z)) {
+        s_sleep_gx = x;
+        s_sleep_gy = y;
+        s_sleep_gz = z;
+        s_sleep_g_valid = true;
+    } else {
+        s_sleep_g_valid = false;
+    }
+
+    s_boot_audio = false;
+    s_pickup_voice_pending = false;
+    s_pickup_voice_seen = false;
+    s_pickup_armed = false;
+    s_pickup_t0 = 0;
+
+    lcd_set_backlight(0);
+    lcd_panel_on(false);
+    s_idle_cnt = 0;
+    s_screen_off = true;
+
+    audio_deactivate();
+    ble_suspend();
+    hx711_power(false);
+    ESP_LOGI(TAG, "autooff: HX711 power-down");
+    s_hx_ok = false;
+    s_retare_n = 0;
+    s_retare_sum = 0;
+    s_view.ok = false;
+    s_view.raw = 0;
+    s_view.delta = 0;
+    s_view.zero = 0;
+    s_view.peak = 0;
+    s_zero_track = 0;
+    s_prev_delta = 0;
+    shot_reset();
+}
+
+static void leave_autooff(void)
+{
+    if (!s_screen_off) return;
+    s_screen_off = false;
+    s_idle_cnt = 0;
+    lcd_panel_on(true);
+    lcd_set_backlight(s_bl_pct);
+    ble_resume();
+    hx711_power(true);
+    ESP_LOGI(TAG, "autooff: HX711 power-up");
+    s_hx_ok = false;
+    s_retare_n = 0;
+    s_retare_sum = 0;
+    s_view.ok = false;
+    s_view.raw = 0;
+    s_view.delta = 0;
+    s_view.zero = 0;
+    s_view.peak = 0;
+    s_zero_track = 0;
+    s_prev_delta = 0;
+    s_sleep_g_valid = false;
+    ESP_LOGI(TAG, "autooff: leave");
+}
+
+static void sync_audio_state(int64_t now)
+{
+    if (s_boot_audio) {
+        if (audio_busy()) {
+            s_boot_audio_seen = true;
+        } else if (s_boot_audio_seen || now - s_boot_audio_t0 > 3000000) {
+            s_boot_audio = false;
+        }
+    }
+    bool want = (s_screen == SCR_START && !s_paused && !s_screen_off) || s_boot_audio;
+    if (want) {
+        if (!audio_is_active()) audio_activate();
+    } else if (audio_is_active()) {
+        audio_deactivate();
+    }
 }
 
 /* ---------------- 主程序 ---------------- */
@@ -338,16 +460,10 @@ void app_main(void)
     input_init();
 
     /* BMI270：标定记录需要 100 Hz 六轴，单独开一个采样任务 */
-    /* 动态调频：没活时降到 80 MHz，需要时再拉满 240 MHz */
-    esp_pm_config_t pm_cfg = {
-        .max_freq_mhz = 240,
-        .min_freq_mhz = 80,
-        .light_sleep_enable = false,
-    };
-    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
-    ESP_LOGI(TAG, "esp_pm: %s (80~240 MHz DFS)", esp_err_to_name(pm_err));
+    ESP_LOGI(TAG, "CPU fixed at 80 MHz (no DFS)");
 
     ui_load();
+    ESP_LOGI(TAG, "AutoOff=%d s, brightness=%d%%, volume=%d%%", s_off_sec, s_bl_pct, s_vol_pct);
     shot_set_auto_fix(s_auto_fix);
     shot_set_learn(s_learn);
     audio_set_glide(s_glide);
@@ -370,9 +486,12 @@ void app_main(void)
     }
 
 #if AUDIO_BOOT_TEST
-    if (audio_ok) {
-        audio_diag_boot();   /* 开机自检：4 段 1kHz + 欢迎语，用来判断功放/喇叭通不通 */
-    }
+if (audio_ok) {
+    s_boot_audio = true;
+    s_boot_audio_t0 = esp_timer_get_time();
+    s_boot_audio_seen = false;
+    audio_diag_boot();   /* one-off welcome; audio is otherwise Start-only */
+}
 #endif
     /* 有记录且插着 USB（说明有人在读），或者开机按住 KEY1，就把记录发出去 */
     /* 只在开机时按住 KEY1 才导标定：插着 USB 就导会让启动日志被二进制刷满 */
@@ -386,7 +505,6 @@ void app_main(void)
     s_view.zero = 0;
 
     /* 不再开机阻塞等 HX711：插上后主循环会自动去皮（retare 逻辑），真正随插随用 */
-    bool hx_ok = false;
     ESP_LOGI(TAG, "HX711: no boot wait, auto-tare when data arrives");
 
     int s_bat_mv = -1;
@@ -406,9 +524,6 @@ void app_main(void)
     int64_t fps_t0 = now, menu_t0 = now, bat_t0 = now, cal_t0 = now;
     uint32_t sps_count = 0;
     uint32_t s_tick = 0;
-    int retare_n = 0;
-    int64_t retare_sum = 0;
-
     while (1) {
         now = esp_timer_get_time();
         s_tick++;
@@ -427,15 +542,25 @@ void app_main(void)
 #endif
 
         /* ---- 按键 ---- */
-        /* ---- screen-off wake: any key only lights the screen; swallow this key press ---- */
-        if (s_screen_off && ev != 0) {
-            lcd_panel_on(true);
-            lcd_set_backlight(s_bl_pct);
-            s_screen_off = false;
-            s_idle_cnt = 0;
-            dirty = true;
-            ESP_LOGI(TAG, "wake: screen on (key swallowed)");
-            ev = 0;
+        /* screen off: first key only wakes; IMU rotation >30 deg also wakes. */
+        if (s_screen_off) {
+            bool wake = false;
+            const char *reason = "";
+            if (ev != 0) {
+                ev = 0;
+                wake = true;
+                reason = "key";
+            } else if (imu_rotated_since_sleep()) {
+                wake = true;
+                reason = "imu>30";
+            }
+            if (wake) {
+                ESP_LOGI(TAG, "autooff wake: %s", reason);
+                leave_autooff();
+                dirty = true;
+            } else {
+                goto loop_delay;
+            }
         }
 
         if (ev & EV_K1_DOUBLE) {
@@ -474,7 +599,7 @@ void app_main(void)
                     /* 15 -> 30 -> 60 -> 关 -> 15 */
                     s_off_sec = (s_off_sec == 15) ? 30 : (s_off_sec == 30) ? 60 : (s_off_sec == 60) ? 0 : 15;
                     s_idle_cnt = 0;                 /* 改完重新计时 */
-                    if (s_screen_off) { lcd_panel_on(true); lcd_set_backlight(s_bl_pct); s_screen_off = false; }
+                    if (s_screen_off) { leave_autooff(); dirty = true; }
                 } else if (s_setup_focus == 3) {
                     s_auto_fix = !s_auto_fix;
                     shot_set_auto_fix(s_auto_fix);
@@ -564,38 +689,18 @@ void app_main(void)
                 dirty = true;
             }
         }
-
+        /* boot welcome once, then codec+amp only while Start is active */
+        sync_audio_state(now);
 
         /* HX711 诊断：连续 2 秒没有采样就报 DAT 电平 */
         {
             static int64_t t_last_sample, t_diag;
             static int32_t last_raw;
             if (s_view.raw != last_raw) { last_raw = s_view.raw; t_last_sample = now; }
-            if (!hx_ok && now - t_diag > 2000000) {
+        if (!s_hx_ok && now - t_diag > 2000000) {
                 t_diag = now;
                 ESP_LOGI(TAG, "hx711: no data, DAT=%d SCK=%d",
                          gpio_get_level(PIN_HX_DT), gpio_get_level(PIN_HX_SCK));
-            }
-        }
-
-        /* ---- 功放管理 ----
-           AW8737 上电后要约 1 秒才稳定，所以射击页面（Start）让功放常开，
-           否则「已搭箭」语音会在冷态功放上播不出声。
-           其它页面静音 800 ms 后关掉：省电，也避免干扰红外接收。 */
-        {
-            bool want_spk = (s_screen == SCR_START && !s_paused) || audio_busy();
-            if (want_spk) {
-                s_spk_idle_t = 0;
-                if (!s_spk_on) { power_spk_enable(true); s_spk_on = true; }
-            } else if (s_spk_on) {
-                if (s_spk_idle_t == 0) {
-                    s_spk_idle_t = now + 800000;
-                } else if (now > s_spk_idle_t) {
-                    power_spk_enable(false);
-                    s_spk_on = false;
-                    s_spk_idle_t = 0;
-                    ESP_LOGI(TAG, "spk amp off (idle)");
-                }
             }
         }
 
@@ -604,16 +709,16 @@ void app_main(void)
         if (hx711_try_read(&raw)) {
             s_view.raw = raw;
             sps_count++;
-            if (!hx_ok) {
+            if (!s_hx_ok) {
                 /* 取前 12 个样本里的最小值当静息基准（比平均更抗“搭着箭开机”） */
-                if (retare_n == 0 || raw < retare_sum) retare_sum = raw;
-                if (++retare_n >= 12) {
-                    s_view.zero = (int32_t)retare_sum;
-                    s_zero_track = (int32_t)retare_sum;
-                    hx_ok = true;
+                if (s_retare_n == 0 || raw < s_retare_sum) s_retare_sum = raw;
+                if (++s_retare_n >= 12) {
+                    s_view.zero = (int32_t)s_retare_sum;
+                    s_zero_track = (int32_t)s_retare_sum;
+                    s_hx_ok = true;
                     s_view.ok = true;
-                    retare_n = 0;
-                    retare_sum = 0;
+                    s_retare_n = 0;
+                    s_retare_sum = 0;
                     ESP_LOGI(TAG, "HX711 up, rest baseline=%ld", (long)s_view.zero);
                     dirty = true;
                 }
@@ -638,7 +743,7 @@ void app_main(void)
                 if (-s_view.delta > s_view.peak) s_view.peak = -s_view.delta;
                 if (!s_paused) cal_feed(s_view.delta, now / 1000);
 
-                if (s_screen == SCR_START && !s_paused) {
+                if (s_screen == SCR_START && !s_paused && s_hx_ok) {
                     if (s_learn) trace_add(s_view.delta, now / 1000);
                     uint32_t sev = shot_feed(s_view.delta, now / 1000, cal_span(), (int)s_imu_tilt);
                     if (sev & SHOT_EV_NOCK)    audio_play_nock();
@@ -717,6 +822,9 @@ void app_main(void)
                         audio_play_pickup();
                         s_pickup_armed = false;
                         s_pickup_t0 = 0;
+                        s_pickup_voice_pending = true;
+                        s_pickup_voice_seen = false;
+                        s_pickup_voice_t0 = now;
                     }
                 } else {
                     s_pickup_t0 = 0;
@@ -729,6 +837,21 @@ void app_main(void)
                    s_view.ok ? 1 : 0, (long)s_view.raw, (long)s_view.delta, (long)s_view.peak,
                    (long)s_view.zero, (unsigned long)s_view.sps, (int)s_screen, s_bat_mv,
                    power_batt_percent(s_bat_mv));
+        }
+
+        /* pickup voice finished -> autooff (only when AutoOff is enabled, still face-down on Start) */
+        if (s_pickup_voice_pending) {
+            if (audio_busy()) {
+                s_pickup_voice_seen = true;
+            } else if (s_pickup_voice_seen || now - s_pickup_voice_t0 > 3000000) {
+                s_pickup_voice_pending = false;
+                if (s_off_sec > 0 && s_screen == SCR_START && !s_paused &&
+                    !s_screen_off && s_imu_face_down) {
+                    ESP_LOGI(TAG, "pickup voice done -> autooff");
+                    enter_autooff();
+                    goto loop_delay;
+                }
+            }
         }
 
         /* ---- 1 Hz 采样率 + 电池电压 ---- */
@@ -778,20 +901,11 @@ void app_main(void)
             if (cal_span() > 0 && d > cal_span() / 20) s_idle_cnt = 0;
         }
         s_prev_delta = s_view.delta;
-        if (!s_screen_off) {
-            s_idle_cnt++;
-            if (s_off_sec > 0 && s_idle_cnt * LOOP_MS > s_off_sec * 1000) {
-                lcd_set_backlight(0);
-                lcd_panel_on(false);
-                s_screen_off = true;
-                ESP_LOGI(TAG, "idle: screen off after %d ms", s_idle_cnt * LOOP_MS);
-            }
-        } else if (s_idle_cnt == 0) {
-            lcd_panel_on(true);
-            lcd_set_backlight(s_bl_pct);
-            s_screen_off = false;
-            dirty = true;
-            ESP_LOGI(TAG, "wake: screen on");
+        s_idle_cnt++;
+        if (s_off_sec > 0 && s_idle_cnt * LOOP_MS > s_off_sec * 1000 &&
+            cal_get()->state != CAL_REC) {
+            ESP_LOGI(TAG, "idle: autooff after %d ms", s_idle_cnt * LOOP_MS);
+            enter_autooff();
         }
 
         /* ---- 画屏 ---- */
@@ -852,8 +966,9 @@ void app_main(void)
             dirty = false;
         }
 
+loop_delay:
         /* 记录期间跑到 100 Hz，让 HX711 的读取延迟 ≤10 ms，便于和 IMU 对齐 */
-        int period_ms = (cal_get()->state == CAL_REC) ? 10 : LOOP_MS;
+        int period_ms = (!s_screen_off && cal_get()->state == CAL_REC) ? 10 : LOOP_MS;
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(period_ms));
     }
 }

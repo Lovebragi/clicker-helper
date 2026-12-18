@@ -43,7 +43,9 @@ static const char *TAG = "ble";
 #define FRAME_TRLIST   0x06
 #define FRAME_SHOTLIST 0x07
 
-static bool s_ready;
+static bool s_inited;
+static bool s_suspended;
+static bool s_stack_up;
 static volatile uint16_t s_conn = 0xFFFF;
 static volatile uint16_t s_tx_handle;
 static volatile int s_mtu = 23;
@@ -332,6 +334,7 @@ static int gap_event(struct ble_gap_event *event, void *arg);
 
 static void advertise(void)
 {
+    if (s_suspended || !s_stack_up) return;
     struct ble_gap_adv_params advp;
     struct ble_hs_adv_fields fields;
     memset(&fields, 0, sizeof(fields));
@@ -376,14 +379,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             s_conn = event->connect.conn_handle;
             ESP_LOGI(TAG, "connected");
-        } else {
+        } else if (!s_suspended) {
             advertise();
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         s_conn = 0xFFFF;
         ESP_LOGI(TAG, "disconnected, re-advertising");
-        advertise();
+        if (!s_suspended) advertise();
         break;
     case BLE_GAP_EVENT_MTU:
         s_mtu = event->mtu.value;
@@ -402,6 +405,35 @@ static void host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
+static bool ble_stack_start(void)
+{
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    ble_hs_cfg.sync_cb = on_sync;
+    ble_hs_cfg.reset_cb = on_reset;
+
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    ble_svc_gap_device_name_set("ClickerS3");
+
+    s_tx_handle = 0;
+    int rc = ble_gatts_count_cfg(gatt_svcs);
+    rc |= ble_gatts_add_svcs(gatt_svcs);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "gatt add rc=%d", rc);
+        nimble_port_deinit();
+        return false;
+    }
+    ESP_LOGI(TAG, "gatt ready, TX value handle=%u", (unsigned)s_tx_handle);
+
+    s_stack_up = true;
+    nimble_port_freertos_init(host_task);
+    return true;
+}
 #endif /* HAVE_NIMBLE */
 
 bool ble_init(void)
@@ -413,25 +445,12 @@ bool ble_init(void)
     s_cmd_q = xQueueCreate(4, 24);
     if (!s_cmd_q) return false;
 
-    esp_err_t err = nimble_port_init();
-    if (err != ESP_OK) { ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(err)); return false; }
-
-    ble_hs_cfg.sync_cb = on_sync;
-    ble_hs_cfg.reset_cb = on_reset;
-
-    ble_svc_gap_init();
-    ble_svc_gatt_init();
-    ble_svc_gap_device_name_set("ClickerS3");
-
-    int rc = ble_gatts_count_cfg(gatt_svcs);
-    rc |= ble_gatts_add_svcs(gatt_svcs);
-    if (rc != 0) { ESP_LOGE(TAG, "gatt add rc=%d", rc); return false; }
-    ESP_LOGI(TAG, "gatt ready, TX value handle=%u", (unsigned)s_tx_handle);
-
-    xTaskCreate(ble_worker, "ble_worker", 4096, NULL, 4, NULL);
-    nimble_port_freertos_init(host_task);
-
-    s_ready = true;
+    if (!s_inited) {
+        xTaskCreate(ble_worker, "ble_worker", 4096, NULL, 4, NULL);
+        s_inited = true;
+    }
+    s_suspended = false;
+    if (!ble_stack_start()) return false;
     ESP_LOGI(TAG, "BLE started (service FFE0, RX FFE1, TX FFE2)");
     return true;
 #else
@@ -440,10 +459,53 @@ bool ble_init(void)
 #endif
 }
 
+bool ble_suspend(void)
+{
+#if HAVE_NIMBLE
+    if (!s_inited) return false;
+    s_suspended = true;
+    if (!s_stack_up) return true;
+    if (s_cmd_q) xQueueReset(s_cmd_q);
+    esp_err_t rc = nimble_port_stop();
+    if (rc == ESP_OK) rc = nimble_port_deinit();
+    else ESP_LOGW(TAG, "nimble_port_stop: %s", esp_err_to_name(rc));
+    s_stack_up = false;
+    s_conn = 0xFFFF;
+    s_mtu = 23;
+    s_tx_handle = 0;
+    ESP_LOGI(TAG, "BLE stopped (%s)", rc == ESP_OK ? "off" : "error");
+    return rc == ESP_OK;
+#else
+    s_suspended = true;
+    return false;
+#endif
+}
+
+bool ble_resume(void)
+{
+#if HAVE_NIMBLE
+    if (!s_inited) return false;
+    if (!s_stack_up) {
+        s_suspended = false;
+        if (!ble_stack_start()) {
+            ESP_LOGE(TAG, "BLE resume failed");
+            return false;
+        }
+        ESP_LOGI(TAG, "BLE resumed");
+    } else {
+        s_suspended = false;
+        advertise();
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool ble_connected(void)
 {
 #if HAVE_NIMBLE
-    return s_conn != 0xFFFF;
+    return s_stack_up && s_conn != 0xFFFF;
 #else
     return false;
 #endif
@@ -452,7 +514,7 @@ bool ble_connected(void)
 int ble_mtu(void)
 {
 #if HAVE_NIMBLE
-    return s_mtu;
+    return s_stack_up ? s_mtu : 0;
 #else
     return 0;
 #endif

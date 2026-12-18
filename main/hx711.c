@@ -35,6 +35,18 @@ void hx711_begin(int pin_dt, int pin_sck)
     gpio_config(&in);
 }
 
+void hx711_power(bool on)
+{
+    if (s_sck < 0) return;
+    if (on) {
+        gpio_set_level(s_sck, 0);
+    } else {
+        /* HX711 power-down: PD_SCK high for >60 us */
+        gpio_set_level(s_sck, 1);
+        esp_rom_delay_us(100);
+    }
+}
+
 bool hx711_ready(void)
 {
     return s_dt >= 0 && gpio_get_level(s_dt) == 0;
